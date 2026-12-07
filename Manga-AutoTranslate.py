@@ -10,7 +10,7 @@ def _():
 
     subprocess.run(
         "rm -rf * && "
-        "git clone https://github.com/amirwolf5122/Manga-AutoTranslate.git && "
+        "!git clone https://github.com/mohamd1382t-debug/mm.git\n "
         "cd Manga-AutoTranslate && "
         "mv * ../ && "
         "rm -rf Manga-AutoTranslate",
