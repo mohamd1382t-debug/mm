@@ -242,79 +242,32 @@ _WEB_PROG_COUNT_RES = (
 )
 
 FONT_BUNDLES = [
-    ("normal",       "Vazirmatn-Bold.ttf", "کودک — متن عادی حباب", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@master/fonts/ttf/Vazirmatn-Bold.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf",
+    ("normal",       "Far_KoodkBd.ttf", "کودک — متن عادی حباب", [
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_KoodkBd.ttf",
     ]),
-    ("free_text",    "Vazirmatn-Regular.ttf", "متن بیرون حباب", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@master/fonts/ttf/Vazirmatn-Regular.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Regular.ttf",
+    ("free_text",    "Estedad-Mad.ttf", "متن بیرون حباب", [
+        "https://github.com/mohamd1382t-debug/hmh/blob/main/Estedad-Mad.ttf",
     ]),
-    ("shout",        "Vazirmatn-Black.ttf", "داد خشم", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@master/fonts/ttf/Vazirmatn-Black.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Black.ttf",
+    ("shout",        "AFSANEH.ttf", "داد خشم", [
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/AFSANEH.ttf",
     ]),
-    ("comedy_shout", "Gandom.ttf", "داد کمدی", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/gandom-font@master/dist/Gandom.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/gandom-font/master/dist/Gandom.ttf",
-        "https://cdn.jsdelivr.net/gh/rastikerdar/shabnam-font@master/dist/Shabnam-Bold.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/shabnam-font/master/dist/Shabnam-Bold.ttf",
+    ("comedy_shout", "B_Kourosh_0.ttf", "داد کمدی", [
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/B_Kourosh_0.ttf",
     ]),
-    ("whisper",      "Nahid.ttf", "زمزمه دست‌نویس", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/nahid-font@master/dist/Nahid.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/nahid-font/master/dist/Nahid.ttf",
-        "https://cdn.jsdelivr.net/gh/rastikerdar/sahel-font@master/dist/Sahel.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/sahel-font/master/dist/Sahel.ttf",
+    ("whisper",      "Far_DastNevis.otf", "زمزمه دست‌نویس", [
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_DastNevis.otf",
     ]),
-    ("thought",      "Samim-Bold.ttf", "تفکر ابری", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/samim-font@master/dist/Samim-Bold.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/samim-font/master/dist/Samim-Bold.ttf",
+    ("thought",      "Far_Morvarid.ttf", "تفکر ابری", [
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_Morvarid.ttf",
     ]),
-    ("system",       "Sahel-Bold.ttf", "پنجرهٔ سیستم/UI (دیجیتال)", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/sahel-font@master/dist/Sahel-Bold.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/sahel-font/master/dist/Sahel-Bold.ttf",
-        "https://cdn.jsdelivr.net/gh/mohamd1382t-debug/mm@main/fonts/Sahel-Bold.ttf",
-        "https://raw.githubusercontent.com/mohamd1382t-debug/mm/main/fonts/Sahel-Bold.ttf",
+    ("system",       "Far_Farnaz.ttf", "UI سیستم/تگ", [
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_Farnaz.ttf",
     ]),
     ("letter",       "Amiri-Regular.ttf", "نامه/طومار", [
-        "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/amiri/Amiri-Regular.ttf",
         "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf",
     ]),
     ("narrator",     "Shabnam-Bold.ttf", "راوی مستطیل", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/shabnam-font@master/dist/Shabnam-Bold.ttf",
         "https://raw.githubusercontent.com/rastikerdar/shabnam-font/master/dist/Shabnam-Bold.ttf",
-    ]),
-    ("monster",      "Sahel-Black.ttf", "صدای هیولا", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/sahel-font@master/dist/Sahel-Black.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/sahel-font/master/dist/Sahel-Black.ttf",
-    ]),
-    ("cry",          "NotoNaskhArabic-Regular.ttf", "گریه", [
-        "https://cdn.jsdelivr.net/gh/mohamd1382t-debug/mm@main/fonts/NotoNaskhArabic-Regular.ttf",
-        "https://raw.githubusercontent.com/mohamd1382t-debug/mm/main/fonts/NotoNaskhArabic-Regular.ttf",
-    ]),
-    ("fear",         "Sahel-Light.ttf", "ترس", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/sahel-font@master/dist/Sahel-Light.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/sahel-font/master/dist/Sahel-Light.ttf",
-    ]),
-    ("broadcast",    "Vazirmatn-Medium.ttf", "بی‌سیم/موبایل/تلویزیون", [
-        "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@master/fonts/ttf/Vazirmatn-Medium.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Medium.ttf",
-    ]),
-    ("sun_thought",  "Parastoo.ttf", "تفکر خورشیدی", [
-        "https://cdn.jsdelivr.net/gh/mohamd1382t-debug/mm@main/fonts/Parastoo.ttf",
-        "https://raw.githubusercontent.com/mohamd1382t-debug/mm/main/fonts/Parastoo.ttf",
-        "https://cdn.jsdelivr.net/gh/rastikerdar/parastoo-font@master/dist/Parastoo.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/parastoo-font/master/dist/Parastoo.ttf",
-    ]),
-    ("square_thought", "NotoNaskhArabic-Bold.ttf", "فکر مربعی", [
-        "https://cdn.jsdelivr.net/gh/mohamd1382t-debug/mm@main/fonts/NotoNaskhArabic-Bold.ttf",
-        "https://raw.githubusercontent.com/mohamd1382t-debug/mm/main/fonts/NotoNaskhArabic-Bold.ttf",
-    ]),
-    ("black",        "Tanha.ttf", "دارک تیره", [
-        "https://cdn.jsdelivr.net/gh/mohamd1382t-debug/mm@main/fonts/Tanha.ttf",
-        "https://raw.githubusercontent.com/mohamd1382t-debug/mm/main/fonts/Tanha.ttf",
-        "https://cdn.jsdelivr.net/gh/rastikerdar/tanha-font@master/dist/Tanha.ttf",
-        "https://raw.githubusercontent.com/rastikerdar/tanha-font@master/dist/Tanha.ttf",
     ]),
 ]
 
