@@ -1,0 +1,372 @@
+
+name: Manga PC (Temporary)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pc_minutes:
+        description: "Manga PC run duration (minutes)"
+        required: false
+        default: "60"
+        type: string
+
+jobs:
+  pc:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+
+          if (Test-Path "requirements.txt") {
+            python -m pip install -r requirements.txt
+          }
+
+      - name: Download fonts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path fonts | Out-Null
+
+          $fonts = @{
+            "Vazirmatn-Bold.ttf" = "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf"
+            "Vazirmatn-Regular.ttf" = "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Regular.ttf"
+            "Lalezar-Regular.ttf" = "https://raw.githubusercontent.com/google/fonts/main/ofl/lalezar/Lalezar-Regular.ttf"
+            "Gandom.ttf" = "https://raw.githubusercontent.com/rastikerdar/gandom-font/master/dist/Gandom.ttf"
+            "Nahid.ttf" = "https://raw.githubusercontent.com/rastikerdar/nahid-font/master/dist/Nahid.ttf"
+            "Sahel.ttf" = "https://raw.githubusercontent.com/rastikerdar/sahel-font/master/dist/Sahel.ttf"
+            "Samim-Bold.ttf" = "https://raw.githubusercontent.com/rastikerdar/samim-font/master/dist/Samim-Bold.ttf"
+            "Shabnam-Bold.ttf" = "https://raw.githubusercontent.com/rastikerdar/shabnam-font/master/dist/Shabnam-Bold.ttf"
+          }
+
+          foreach ($font in $fonts.GetEnumerator()) {
+            Write-Host "Downloading $($font.Key)"
+
+            curl.exe -fL $font.Value -o "fonts/$($font.Key)"
+
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Font download failed: $($font.Key)"
+            }
+          }
+
+          Get-ChildItem fonts
+
+      - name: Start Manga PC (public link + auto shutdown)
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          MANGA_SHARE: "1"
+          MANGA_BORE: "on"
+          MANGA_APP_PORT: "7860"
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $env:MANGA_SHARE = "1"
+          $env:MANGA_BORE = "on"
+          $env:MANGA_APP_PORT = "7860"
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
+
+          $minutes = 60
+
+          try {
+            $inputMinutes = [int]("${{ inputs.pc_minutes }}")
+
+            if ($inputMinutes -ge 5) {
+              $minutes = $inputMinutes
+            }
+          }
+          catch {
+            $minutes = 60
+          }
+
+          if ($minutes -gt 300) {
+            $minutes = 300
+          }
+
+          $seconds = $minutes * 60
+
+          if (-not (Test-Path "manga_app.py")) {
+            throw "manga_app.py not found"
+          }
+
+          if (-not (Test-Path "manga.py")) {
+            throw "manga.py not found"
+          }
+
+          Write-Host "========================================"
+          Write-Host " Manga AutoTranslate - PC Mode"
+          Write-Host " Duration: $minutes minutes"
+          Write-Host " Tunnels: Cloudflare + Gradio Share + Bore"
+          Write-Host " Links are health-checked (HTTP 200)"
+          Write-Host "========================================"
+          Write-Host " Only open VERIFIED links (shown below)"
+          Write-Host ""
+
+          Remove-Item pc_run.log, pc_error.log, cf_out.log, cf_err.log, cloudflared.exe -Force -ErrorAction SilentlyContinue
+
+          $app = Start-Process `
+            -FilePath "python" `
+            -ArgumentList @("-X", "utf8", "-u", "manga_app.py", "--web") `
+            -PassThru `
+            -NoNewWindow `
+            -RedirectStandardOutput "pc_run.log" `
+            -RedirectStandardError "pc_error.log"
+
+          Write-Host "Application PID: $($app.Id)"
+
+          $cf = $null
+
+          try {
+            Write-Host "Downloading cloudflared..."
+
+            & curl.exe -fL -s --retry 3 --max-time 180 -o cloudflared.exe "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+
+            if ($LASTEXITCODE -eq 0 -and (Test-Path ".\cloudflared.exe")) {
+              $cf = Start-Process `
+                -FilePath (Resolve-Path ".\cloudflared.exe").Path `
+                -ArgumentList @("tunnel", "--url", "http://127.0.0.1:7860", "--no-autoupdate", "--protocol", "http2") `
+                -PassThru `
+                -NoNewWindow `
+                -RedirectStandardOutput "cf_out.log" `
+                -RedirectStandardError "cf_err.log"
+
+              Write-Host "cloudflared PID: $($cf.Id) (waiting for trycloudflare.com URL)"
+            }
+            else {
+              Write-Warning "cloudflared download failed - using gradio/bore links only"
+            }
+          }
+          catch {
+            Write-Warning "cloudflared setup failed: $_"
+          }
+
+          function Read-Log([string]$path) {
+            if (Test-Path $path) {
+              return (Get-Content $path -Raw -Encoding UTF8 -ErrorAction SilentlyContinue)
+            }
+            return ""
+          }
+
+          $links = @{}
+
+          $start = Get-Date
+          $deadline = $start.AddSeconds($seconds)
+          $nextVerify = $start.AddSeconds(20)
+          $nextRecheck = $start.AddSeconds(90)
+          $nextStatus = $start.AddSeconds(60)
+          $nextDebug = $start.AddSeconds(210)
+
+          Write-Host "Waiting for public link..."
+
+          while (-not $app.HasExited) {
+            $now = Get-Date
+
+            if ($now -ge $deadline) {
+              Write-Host "Time limit reached."
+              break
+            }
+
+            $appLog = (Read-Log "pc_run.log") + (Read-Log "pc_error.log")
+            $cfLog = (Read-Log "cf_out.log") + (Read-Log "cf_err.log")
+
+            $g = [regex]::Match($appLog, 'https://[a-zA-Z0-9.-]+\.gradio\.live')
+            if ($g.Success -and -not $links.ContainsKey($g.Value)) {
+              $links[$g.Value] = @{ label = "GRADIO"; ok = $false; code = "" }
+              Write-Host "[link] found GRADIO: $($g.Value)"
+            }
+
+            $b = [regex]::Match($appLog, 'https?://(?:[a-zA-Z0-9-]+\.)*bore\.pub(?::[0-9]+)?')
+            if ($b.Success -and -not $links.ContainsKey($b.Value)) {
+              $links[$b.Value] = @{ label = "BORE"; ok = $false; code = "" }
+              Write-Host "[link] found BORE: $($b.Value)"
+            }
+
+            $c = [regex]::Match($cfLog, 'https://[a-zA-Z0-9-]+\.trycloudflare\.com')
+            if ($c.Success -and -not $links.ContainsKey($c.Value)) {
+              $links[$c.Value] = @{ label = "CLOUDFLARE"; ok = $false; code = "" }
+              Write-Host "[link] found CLOUDFLARE: $($c.Value)"
+            }
+
+            if ($now -ge $nextVerify -and $links.Count -gt 0) {
+              foreach ($url in @($links.Keys)) {
+                if ($links[$url].ok) {
+                  continue
+                }
+
+                $code = ""
+                try {
+                  $code = ((& curl.exe -s -o NUL -w "%{http_code}" --max-time 15 $url) -join "").Trim()
+                }
+                catch {
+                  $code = ""
+                }
+
+                $links[$url].code = $code
+
+                if ($code -match '^[23][0-9][0-9]$') {
+                  $links[$url].ok = $true
+                  $lbl = $links[$url].label
+
+                  Write-Host ""
+                  Write-Host "========================================"
+                  Write-Host " PUBLIC $lbl LINK (verified $code):"
+                  Write-Host " $url"
+                  Write-Host "========================================"
+                  Write-Host ""
+
+                  Write-Output "::notice::Manga PC public link - $lbl - verified $code - $url"
+
+                  try {
+                    if ($env:GITHUB_STEP_SUMMARY) {
+                      Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8 -Value "`n### $lbl Public Link (verified $code)`n`n**[$url]($url)**`n`n> Active until the run ends (max $minutes minutes).`n"
+                    }
+                  }
+                  catch { }
+                }
+              }
+
+              $nextVerify = (Get-Date).AddSeconds(20)
+            }
+
+            if ($now -ge $nextRecheck) {
+              foreach ($url in @($links.Keys)) {
+                if (-not $links[$url].ok) {
+                  continue
+                }
+
+                $code = ""
+                try {
+                  $code = ((& curl.exe -s -o NUL -w "%{http_code}" --max-time 15 $url) -join "").Trim()
+                }
+                catch {
+                  $code = ""
+                }
+
+                $links[$url].code = $code
+
+                if ($code -notmatch '^[23][0-9][0-9]$') {
+                  Write-Warning "Link health check failed: $url ($code)"
+                }
+              }
+
+              $nextRecheck = (Get-Date).AddSeconds(90)
+            }
+
+            if ($now -ge $nextStatus) {
+              $elapsed = [int]($now - $start).TotalSeconds
+              $leftMin = [int][Math]::Ceiling(($seconds - $elapsed) / 60)
+
+              $appState = "up"
+              if ($app.HasExited) { $appState = "down" }
+
+              $cfState = "off"
+              if ($cf) {
+                if (-not $cf.HasExited) { $cfState = "running" } else { $cfState = "down" }
+              }
+
+              $localCode = ""
+              try {
+                $localCode = ((& curl.exe -s -o NUL -w "%{http_code}" --max-time 5 http://127.0.0.1:7860) -join "").Trim()
+              }
+              catch {
+                $localCode = ""
+              }
+
+              Write-Host "[status] running $elapsed s - $leftMin min left - app: $appState (local: $localCode) - cloudflared: $cfState - links: $($links.Count)"
+
+              foreach ($url in @($links.Keys)) {
+                $st = "PENDING"
+                if ($links[$url].ok) { $st = "OK($($links[$url].code))" }
+                Write-Host "[status]   $($links[$url].label) $st $url"
+              }
+
+              $nextStatus = (Get-Date).AddSeconds(60)
+            }
+
+            if ($links.Count -eq 0 -and $now -ge $nextDebug) {
+              Write-Warning "No public link yet. Log tails:"
+
+              if (Test-Path "pc_run.log") {
+                Get-Content pc_run.log -Tail 25
+              }
+
+              if (Test-Path "pc_error.log") {
+                Get-Content pc_error.log -Tail 25
+              }
+
+              if (Test-Path "cf_err.log") {
+                Get-Content cf_err.log -Tail 15
+              }
+
+              $nextDebug = (Get-Date).AddSeconds(180)
+            }
+
+            Start-Sleep -Seconds 5
+            $app.Refresh()
+          }
+
+          Write-Host ""
+          Write-Host "Stopping Manga server..."
+
+          $app.Refresh()
+          if (-not $app.HasExited) {
+            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          }
+
+          if ($cf) {
+            $cf.Refresh()
+            if (-not $cf.HasExited) {
+              Stop-Process -Id $cf.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          Write-Host ""
+          Write-Host "========== APPLICATION LOG =========="
+
+          if (Test-Path "pc_run.log") {
+            Get-Content pc_run.log -Tail 100
+          }
+
+          Write-Host ""
+          Write-Host "========== ERROR LOG =========="
+
+          if (Test-Path "pc_error.log") {
+            Get-Content pc_error.log -Tail 60
+          }
+
+          if (Test-Path "cf_err.log") {
+            Write-Host ""
+            Write-Host "========== CLOUDFLARED LOG (tail) =========="
+            Get-Content cf_err.log -Tail 40
+          }
+
+          Write-Host ""
+          Write-Host "========================================"
+          Write-Host " Manga PC stopped."
+          Write-Host "========================================"
+
+          $verified = 0
+          foreach ($url in @($links.Keys)) {
+            if ($links[$url].ok) { $verified++ }
+          }
+
+          Write-Host "Links found: $($links.Count) - verified (HTTP 200): $verified"
+
+          if ($verified -eq 0) {
+            Write-Warning "No verified public link (HTTP 200) was achieved. See logs above."
+            exit 1
+          }
+
+          exit 0

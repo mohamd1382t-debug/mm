@@ -1,0 +1,260 @@
+name: Android Real-arm64 Test (released APK on redroid)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/android-real-arm.yml"
+      - ".redroid/**"
+
+permissions:
+  contents: read
+
+jobs:
+  redroid-real-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Host recon (kernel / binder / kvm)
+        run: |
+          uname -a
+          echo "nproc: $(nproc)"
+          grep -m1 "model name" /proc/cpuinfo || grep -m1 "Model" /proc/cpuinfo || true
+          free -h | head -2
+          ls -la /dev/kvm /dev/binder* 2>/dev/null || true
+          lsmod | grep -i binder || true
+          docker --version
+
+      - name: Install adb (arm64) + host verify deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq adb unzip
+          adb version
+          python3 -m pip install --upgrade pip -q
+          python3 -m pip install -q pymupdf pillow numpy requests opencv-python-headless
+
+      - name: Setup binder devices (redroid prerequisite)
+        run: |
+          set -x
+          if sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"; then
+            echo "binder_linux module OK (modprobe)"
+          else
+            echo "modprobe failed → linux-modules-extra → retry"
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
+            sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          fi
+          if ! ls /dev/binder /dev/hwbinder /dev/vndbinder >/dev/null 2>&1; then
+            echo "→ binderfs fallback"
+            sudo mkdir -p /dev/binderfs
+            sudo mount -t binder binderfs /dev/binderfs || true
+            ls -la /dev/binderfs || true
+          fi
+          ls -la /dev/binder /dev/hwbinder /dev/vndbinder /dev/binderfs 2>/dev/null || true
+          ls /dev/binder /dev/hwbinder /dev/vndbinder >/dev/null 2>&1 \
+            || ls /dev/binderfs/binder-control >/dev/null 2>&1 \
+            || { echo "::error::NO BINDER DEVICES — redroid cannot run"; exit 1; }
+
+      - name: Start redroid (Android 13, arm64, real container)
+        run: |
+          set -x
+          TAG="redroid/redroid:13.0.0_64only-latest"
+          docker pull --platform linux/arm64 "$TAG" \
+            || TAG="redroid/redroid:13.0.0-latest" \
+            || exit 1
+          docker pull --platform linux/arm64 "$TAG" || true
+          docker run -d --privileged --name redroid \
+            -p 6555:5555 \
+            -v /tmp/redroid-data:/data \
+            --platform linux/arm64 \
+            "$TAG" \
+            androidboot.redroid_width=1080 \
+            androidboot.redroid_height=2280 \
+            androidboot.redroid_dpi=440 \
+            androidboot.redroid_gpu_mode=guest
+          sleep 12
+          docker ps --filter name=redroid
+          docker logs redroid 2>&1 | tail -25 || true
+
+      - name: Wait for Android boot
+        run: |
+          adb start-server || true
+          OK=0
+          for i in $(seq 1 72); do
+            adb connect localhost:6555 >/dev/null 2>&1 || true
+            V=$(adb -s localhost:6555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+            if [ "$V" = "1" ]; then OK=1; echo "boot completed after ~$((i*5))s"; break; fi
+            if [ $((i % 6)) = 0 ]; then
+              echo "--- wait $((i*5))s ---"
+              docker logs --tail 4 redroid 2>/dev/null || true
+            fi
+            sleep 5
+          done
+          if [ "$OK" != "1" ]; then
+            echo "=== BOOT FAILED — docker logs:"
+            docker logs redroid 2>&1 | tail -80 || true
+            exit 1
+          fi
+          adb devices
+          N=$(adb devices | grep -cw device || true)
+          if [ "$N" != "1" ]; then
+            echo "::error::expected exactly 1 adb device, got $N:"; adb devices; exit 1
+          fi
+          echo "ANDROID_SERIAL=localhost:6555" >> "$GITHUB_ENV"
+          echo "== Android: $(adb -s localhost:6555 shell getprop ro.build.version.release | tr -d '\r') \
+               abilist: $(adb -s localhost:6555 shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          adb -s localhost:6555 shell "cat /proc/cpuinfo" 2>/dev/null | grep -m2 -E "CPU part|CPU implementer" || true
+          wm=$(adb -s localhost:6555 shell wm size | tr -d '\r'); echo "wm size: $wm"
+
+      - name: adb root (release APK is not debuggable)
+        run: |
+          adb -s localhost:6555 root || true
+          sleep 5
+          adb connect localhost:6555 >/dev/null 2>&1 || true
+          ID=$(adb -s localhost:6555 shell id | tr -d '\r')
+          echo "shell id: $ID"
+          case "$ID" in
+            *uid=0*) echo "ROOT OK" ;;
+            *) echo "::warning::root shell unavailable — will try su 0 / run-as fallbacks" ;;
+          esac
+
+      - name: Disable animations (uiautomator idle-state fix)
+        run: |
+          adb -s localhost:6555 shell settings put global window_animation_scale 0.0
+          adb -s localhost:6555 shell settings put global transition_animation_scale 0.0
+          adb -s localhost:6555 shell settings put global animator_duration_scale 0.0
+          adb -s localhost:6555 shell svc power stayon true || true
+          echo "== animation scales:"
+          adb -s localhost:6555 shell settings get global animator_duration_scale || true
+          adb -s localhost:6555 shell input keyevent 82 || true
+          sleep 2
+          adb -s localhost:6555 shell uiautomator dump /sdcard/probe.xml || true
+          adb -s localhost:6555 shell cat /sdcard/probe.xml 2>/dev/null | head -c 200 || true
+          echo
+
+      - name: Download released arm64 APK (the real build)
+        run: |
+          curl -fL --retry 3 --max-time 900 -o /tmp/MangaTranslator-arm64.apk \
+            "https://github.com/mohamd1382t-debug/mm/releases/download/apk/MangaTranslator-arm64.apk"
+          ls -la /tmp/MangaTranslator-arm64.apk
+          test "$(stat -c%s /tmp/MangaTranslator-arm64.apk)" -gt 50000000
+
+      - name: Install APK + permissions
+        run: |
+          adb -s localhost:6555 install -r /tmp/MangaTranslator-arm64.apk
+          adb -s localhost:6555 shell pm grant com.amirwolf.mangatranslator android.permission.POST_NOTIFICATIONS || true
+          adb -s localhost:6555 shell dumpsys package com.amirwolf.mangatranslator | grep -E "versionName|versionCode|flags=|targetSdk" | head -5
+
+      - name: Push test assets (image + models + prefs) via root
+        run: |
+          set -e
+          mkdir -p /tmp/models /tmp/armout
+          B1="https://raw.githubusercontent.com/mohamd1382t-debug/mm/${GITHUB_SHA}/ci_imgs"
+          B2="https://raw.githubusercontent.com/mohamd1382t-debug/mm/main/ci_imgs"
+          curl -fsSL --retry 2 --max-time 120 -o /tmp/img5.webp "$B1/img5.webp" \
+            || curl -fsSL --retry 2 --max-time 120 -o /tmp/img5.webp "$B2/img5.webp"
+          test -s /tmp/img5.webp
+          rel="https://github.com/mohamd1382t-debug/mm/releases/download/models"
+          ms="https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2"
+          curl -fL --retry 3 --max-time 300  -o /tmp/models/det.onnx   "$rel/detector-v4-s_int8.onnx"
+          curl -fL --retry 3 --max-time 900  -o /tmp/models/lama.onnx  "$rel/lama-manga-dyn.onnx"
+          curl -fL --retry 3 --max-time 600  -o /tmp/models/det_ocr.onnx "$ms/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx"
+          curl -fL --retry 3 --max-time 900  -o /tmp/models/rec_ocr.onnx "$rel/PP-OCRv6_medium_rec_onnx.onnx"
+          curl -fL --retry 3 --max-time 300  -o /tmp/models/chars.txt  "$rel/ppocrv6_chars.txt"
+          curl -fL --retry 3 --max-time 600  -o /tmp/models/cls.onnx   "$ms/onnx/PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx"
+          ls -la /tmp/models
+          A="adb -s localhost:6555"
+          D="/data/user/0/com.amirwolf.mangatranslator"
+          $A push /tmp/img5.webp        /data/local/tmp/test.webp
+          $A push /tmp/models/det.onnx  /data/local/tmp/det.onnx
+          $A push /tmp/models/lama.onnx /data/local/tmp/lama.onnx
+          $A push /tmp/models/det_ocr.onnx /data/local/tmp/det_ocr.onnx
+          $A push /tmp/models/rec_ocr.onnx /data/local/tmp/rec_ocr.onnx
+          $A push /tmp/models/chars.txt /data/local/tmp/chars.txt
+          $A push /tmp/models/cls.onnx  /data/local/tmp/cls.onnx
+          $A shell "mkdir -p $D/files/.cache/manga_translator_models $D/files/rapidocr_models $D/shared_prefs"
+          $A shell "cat /data/local/tmp/test.webp    > $D/files/test.webp"
+          $A shell "cp /data/local/tmp/det.onnx      $D/files/.cache/manga_translator_models/detector-v4-s_int8.onnx"
+          $A shell "cp /data/local/tmp/lama.onnx     $D/files/.cache/manga_translator_models/lama-manga-dyn.onnx"
+          $A shell "cp /data/local/tmp/det_ocr.onnx  $D/files/rapidocr_models/PP-OCRv6_det_small.onnx"
+          $A shell "cp /data/local/tmp/rec_ocr.onnx  $D/files/rapidocr_models/PP-OCRv6_medium_rec_onnx.onnx"
+          $A shell "cp /data/local/tmp/chars.txt     $D/files/rapidocr_models/ppocrv6_chars.txt"
+          $A shell "cp /data/local/tmp/cls.onnx      $D/files/rapidocr_models/ch_ppocr_mobile_v2.0_cls_mobile.onnx"
+          $A shell "echo PD94bWwgdmVyc2lvbj0nMS4wJyBlbmNvZGluZz0ndXRmLTgnIHN0YW5kYWxvbmU9J3llcycgPz4KPG1hcD4KICAgIDxzdHJpbmcgbmFtZT0iaW5wX3VwbG9hZF9wYXRoIj4vZGF0YS91c2VyLzAvY29tLmFtaXJ3b2xmLm1hbmdhdHJhbnNsYXRvci9maWxlcy90ZXN0LndlYnA8L3N0cmluZz4KICAgIDxzdHJpbmcgbmFtZT0iZmFrZV90ZXN0Ij50cnVlPC9zdHJpbmc+CiAgICA8c3RyaW5nIG5hbWU9ImNsZWFuX29ubHkiPnRydWU8L3N0cmluZz4KICAgIDxzdHJpbmcgbmFtZT0id2ViX2RlYnVnIj50cnVlPC9zdHJpbmc+CiAgICA8c3RyaW5nIG5hbWU9ImNsZWFuX21ldGhvZCI+bGFtYS1tYW5nYTwvc3RyaW5nPgogICAgPHN0cmluZyBuYW1lPSJvdXRfZm10Ij5QREY8L3N0cmluZz4KICAgIDxzdHJpbmcgbmFtZT0icmVhZGVyIj5ydGw8L3N0cmluZz4KICAgIDxib29sZWFuIG5hbWU9ImJhdHRlcnlfYXNrZWQiIHZhbHVlPSJ0cnVlIiAvPgogICAgPGJvb2xlYW4gbmFtZT0idmlld2VyX2hpbnRfdjMiIHZhbHVlPSJ0cnVlIiAvPgo8L21hcD4K | base64 -d > $D/shared_prefs/manga_settings.xml"
+          echo "== injected files:"
+          $A shell "ls -la $D/files/.cache/manga_translator_models $D/files/rapidocr_models $D/shared_prefs"
+
+      - name: Launch app + run translation (run 1 — cold)
+        run: |
+          adb -s localhost:6555 shell am start -W -n com.amirwolf.mangatranslator/.MainActivity
+          sleep 8
+          adb -s localhost:6555 shell screencap -p /sdcard/launch.png
+          adb -s localhost:6555 pull /sdcard/launch.png /tmp/armout/01_launch.png || true
+          python3 .redroid/tap_run_arm.py || {
+            adb -s localhost:6555 shell screencap -p /sdcard/fail.png || true
+            adb -s localhost:6555 pull /sdcard/fail.png /tmp/armout/99_tap_fail.png || true
+            exit 1
+          }
+
+      - name: Wait for engine (run 1)
+        run: |
+          python3 .redroid/wait_done_arm.py 60 || {
+            adb -s localhost:6555 shell screencap -p /sdcard/done.png || true
+            adb -s localhost:6555 pull /sdcard/done.png /tmp/armout/99_wait_fail.png || true
+            exit 1
+          }
+          adb -s localhost:6555 shell screencap -p /sdcard/done.png
+          adb -s localhost:6555 pull /sdcard/done.png /tmp/armout/02_done_run1.png || true
+
+      - name: Collect run 1 + red-stain gate
+        run: |
+          adb -s localhost:6555 exec-out cat /data/user/0/com.amirwolf.mangatranslator/files/manga.log > /tmp/armout/manga_run1.log || true
+          adb -s localhost:6555 shell "ls -la /data/user/0/com.amirwolf.mangatranslator/files/work/out" | tee /tmp/armout/out_ls1.txt || true
+          adb -s localhost:6555 exec-out cat /data/user/0/com.amirwolf.mangatranslator/files/work/out/test.pdf > /tmp/armout/test_run1.pdf || true
+          adb -s localhost:6555 logcat -d -t 2500 > /tmp/armout/logcat_run1.txt || true
+          test -s /tmp/armout/test_run1.pdf
+          python3 .ci_scripts/check_red.py /tmp/armout/test_run1.pdf /tmp/img5.webp
+
+      - name: Run 2 (warm cache — speed comparison)
+        run: |
+          adb -s localhost:6555 shell am force-stop com.amirwolf.mangatranslator || true
+          sleep 2
+          adb -s localhost:6555 shell ": > /data/user/0/com.amirwolf.mangatranslator/files/manga.log" || true
+          adb -s localhost:6555 logcat -c || true
+          adb -s localhost:6555 shell am start -W -n com.amirwolf.mangatranslator/.MainActivity || true
+          sleep 8
+          python3 .redroid/tap_run_arm.py
+          python3 .redroid/wait_done_arm.py 60
+          adb -s localhost:6555 exec-out cat /data/user/0/com.amirwolf.mangatranslator/files/manga.log > /tmp/armout/manga_run2.log || true
+          adb -s localhost:6555 exec-out cat /data/user/0/com.amirwolf.mangatranslator/files/work/out/test.pdf > /tmp/armout/test_run2.pdf || true
+          adb -s localhost:6555 logcat -d -t 2000 > /tmp/armout/logcat_run2.txt || true
+
+      - name: Timing summary (arm64 real device)
+        if: always()
+        run: |
+          echo "=================================================="
+          echo " TIMING — arm64 واقعی (redroid روی رانر Ampere)"
+          echo "=================================================="
+          for f in /tmp/armout/manga_run1.log /tmp/armout/manga_run2.log; do
+            [ -s "$f" ] || continue
+            echo "--- $(basename $f) ---"
+            grep -E "زمانِ استخراج|میانگینِ|پاکسازی:|متن استخراج شد|\[⚡\]|موتور|END — done" "$f" | tail -14 || true
+          done
+          echo "=== CPU ==="
+          grep -m1 "model name\|Model" /proc/cpuinfo || true
+          echo "cores: $(nproc)"
+
+      - name: Upload artifacts (screenshots + logs + PDFs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redroid-arm64-results
+          path: |
+            /tmp/armout/
+            /tmp/scr_fail.png
+          if-no-files-found: warn

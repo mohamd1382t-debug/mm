@@ -1,0 +1,51 @@
+name: Speed Bench (Modal GPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gpu:
+        description: "نوعِ GPU (T4 ارزان‌ترین، L4، A10G، A100…)"
+        required: false
+        default: "T4"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  modal-bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Modal CLI
+        run: pip install -q modal
+
+      - name: Run bench on Modal GPU
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          MODAL_GPU: ${{ inputs.gpu }}
+          BENCH_REF: main
+        run: |
+          set -o pipefail
+          modal token set --token-id "$MODAL_TOKEN_ID" \
+            --token-secret "$MODAL_TOKEN_SECRET" >/dev/null
+          modal run .modal/manga_bench.py 2>&1 | tee modal_bench.log
+
+      - name: Upload bench
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-speed-modal-gpu
+          path: |
+            modal_bench.log
+            bench_modal_summary.json
+          if-no-files-found: warn
