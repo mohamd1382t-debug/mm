@@ -10305,10 +10305,7 @@ window.__mangaAis = {
                 "comedy_shout": "کروش (کمدی)", "whisper": "زمزمه",
                 "thought": "تفکر", "system": "سیستم/تگ",
                 "letter": "نامه/طومار", "narrator": "راوی", "free_text": "متن آزاد",
-                "monster": "هیولا (رکاس)", "cry": "گریه (بالو)",
-                "fear": "ترس (کتیبه)", "broadcast": "بی‌سیم (چنگا)",
-                "sun_thought": "تفکر خورشیدی (پرستو)",
-                "square_thought": "فکر مربعی (کوفی)", "black": "دارک (تنها)",
+                
             }
             tone_uploads = []
             tone_slots = []
@@ -12240,7 +12237,7 @@ window.__mangaAis = {
             active_tones = ["normal"]
             for si, slot in enumerate(tone_slots):
                 fp = tone_files[si] if si < len(tone_files) else None
-                en = tone_enables[si] if si < len(tone_enables) else True
+                en = tone_enables[si] if si < len(tone_enables) else False
                 if not en:
                     continue
                 if not fp:
