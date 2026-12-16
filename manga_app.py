@@ -267,7 +267,7 @@ FONT_BUNDLES = [
         "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf",
     ]),
     ("narrator",     "Shabnam-Bold.ttf", "راوی مستطیل", [
-        "https://raw.githubusercontent.com/rastikerdar/shabnam-font/master/dist/Shabnam-Bold.ttf",
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_KoodkBd.ttf",
     ]),
 ]
 
