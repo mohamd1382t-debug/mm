@@ -247,7 +247,7 @@ FONT_BUNDLES = [
     ]),
     ("shout",        "AFSANEH.ttf", "داد خشم", [
         "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/AFSANEH.ttf",
-
+    ]),
 ]
 
 def _norm_instr(text: str) -> str:
