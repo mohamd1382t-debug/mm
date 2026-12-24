@@ -243,32 +243,11 @@ _WEB_PROG_COUNT_RES = (
 
 FONT_BUNDLES = [
     ("normal",       "Far_KoodkBd.ttf", "کودک — متن عادی حباب", [
-        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_KoodkBd.ttf",
-    ]),
-    ("free_text",    "Estedad-Mad.ttf", "متن بیرون حباب", [
-        "https://github.com/mohamd1382t-debug/hmh/blob/main/Estedad-Mad.ttf",
+        "https://github.com/mohamd1382t-debug/hmh/blob/main/Mikhak-Bold.ttf",
     ]),
     ("shout",        "AFSANEH.ttf", "داد خشم", [
         "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/AFSANEH.ttf",
-    ]),
-    ("comedy_shout", "B_Kourosh_0.ttf", "داد کمدی", [
-        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/B_Kourosh_0.ttf",
-    ]),
-    ("whisper",      "Far_DastNevis.otf", "زمزمه دست‌نویس", [
-        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_DastNevis.otf",
-    ]),
-    ("thought",      "Far_Morvarid.ttf", "تفکر ابری", [
-        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_Morvarid.ttf",
-    ]),
-    ("system",       "Far_Farnaz.ttf", "UI سیستم/تگ", [
-        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_Farnaz.ttf",
-    ]),
-    ("letter",       "Amiri-Regular.ttf", "نامه/طومار", [
-        "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf",
-    ]),
-    ("narrator",     "Shabnam-Bold.ttf", "راوی مستطیل", [
-        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Far_KoodkBd.ttf",
-    ]),
+
 ]
 
 def _norm_instr(text: str) -> str:
