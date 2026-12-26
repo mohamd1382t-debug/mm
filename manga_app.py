@@ -3158,8 +3158,8 @@ WEB_CSS = """
   --ink-line: #1f1f24;
   --ink-text: #e8e6e1;
   --ink-dim: #97948c;
-  --ink-red: #ff4a3d;
-  --ink-red-deep: #c9271c;
+  --ink-red: #a855f7;
+  --ink-red-deep: #7e22ce;
 }
 body, .gradio-container, footer, .gradio-container .prose {
   background: var(--ink-bg) !important; color: var(--ink-text) !important;
