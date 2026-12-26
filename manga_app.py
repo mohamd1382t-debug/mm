@@ -1,0 +1,14554 @@
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import urllib.parse
+from datetime import datetime
+from typing import Optional
+
+APP_NAME = "مانگا مترجم"
+APP_VER = "1.14.538"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+_APP_HTTP_BACKEND = "none"
+try:
+    import aiohttp as _aiohttp_mod
+
+    class _AppAioResp:
+        __slots__ = ("status_code", "headers", "content", "_text")
+
+        def __init__(self, status, headers, content):
+            self.status_code = int(status)
+            self.headers = headers or {}
+            self.content = content or b""
+            self._text = None
+
+        @property
+        def text(self):
+            if self._text is None:
+                try:
+                    self._text = self.content.decode("utf-8", "replace")
+                except Exception:
+                    self._text = ""
+            return self._text
+
+        def json(self):
+            return json.loads(self.text or "null")
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError("HTTP %s" % self.status_code)
+
+        def close(self):
+            pass
+
+    _APP_AIO_LOCK = threading.Lock()
+    _APP_AIO_STATE = {"loop": None, "sess": None, "t": None,
+                      "ready": threading.Event()}
+
+    def _app_aio_loop():
+        with _APP_AIO_LOCK:
+            if _APP_AIO_STATE["t"] is None:
+                import asyncio
+
+                def _run():
+                    import asyncio as _a
+                    _APP_AIO_STATE["loop"] = _a.new_event_loop()
+                    _a.set_event_loop(_APP_AIO_STATE["loop"])
+                    _APP_AIO_STATE["ready"].set()
+                    try:
+                        _APP_AIO_STATE["loop"].run_forever()
+                    except Exception:
+                        pass
+
+                _APP_AIO_STATE["t"] = threading.Thread(
+                    target=_run, daemon=True, name="mangaapp-aiohttp")
+                _APP_AIO_STATE["t"].start()
+            _APP_AIO_STATE["ready"].wait(30.0)
+            return _APP_AIO_STATE["loop"]
+
+    def _APP_HTTP_GET(u, headers=None, timeout=25.0, **kw):
+        import asyncio
+        loop = _app_aio_loop()
+
+        async def _go():
+            if _APP_AIO_STATE["sess"] is None \
+                    or _APP_AIO_STATE["sess"].closed:
+                _APP_AIO_STATE["sess"] = _aiohttp_mod.ClientSession(
+                    connector=_aiohttp_mod.TCPConnector(
+                        limit=12, ttl_dns_cache=300, enable_cleanup_closed=True),
+                    timeout=_aiohttp_mod.ClientTimeout(total=None))
+            to = _aiohttp_mod.ClientTimeout(total=max(5.0, float(timeout or 25)))
+            async with _APP_AIO_STATE["sess"].get(
+                    u, headers=headers, timeout=to,
+                    allow_redirects=True) as r:
+                return _AppAioResp(r.status, dict(r.headers), await r.read())
+
+        fut = asyncio.run_coroutine_threadsafe(_go(), loop)
+        try:
+            return fut.result(timeout=max(6.0, float(timeout or 25) + 5.0))
+        except Exception:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+            raise
+
+    _APP_HTTP_BACKEND = "aiohttp"
+except Exception:
+    def _APP_HTTP_GET(u, headers=None, timeout=25.0, **kw):
+        import requests as _rq
+        return _rq.get(u, headers=headers, timeout=timeout, **kw)
+
+    _APP_HTTP_BACKEND = "requests"
+MANGA_PY = os.path.join(HERE, "manga.py")
+WORK_DIR = os.path.join(HERE, "workspace")
+UPLOAD_DIR = os.path.join(WORK_DIR, "input")
+OUT_DIR = os.path.join(WORK_DIR, "output")
+FONT_DIR = os.path.join(HERE, "fonts")
+CFG_PATH = os.path.join(WORK_DIR, "config.json")
+HIST_PATH = os.path.join(WORK_DIR, "history.jsonl")
+MODELS_DIR = os.path.expanduser("~/.cache/manga_translator_models")
+
+KEY_ENV_ORDER = ("GEMINI_API_KEYS", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                 "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "GROQ_API_KEY",
+                 "XAI_API_KEY", "TOGETHER_API_KEY", "OPENROUTER_API_KEY", "API_KEY")
+PROVIDER_ALIASES = {"chatgpt": "openai", "grok": "xai"}
+PROVIDERS = ["gemini", "custom"]
+
+def _load_ui_texts():
+    try:
+        import importlib.util
+        _p = os.path.join(HERE, "manga_sections", "05_ui_texts.py")
+        _sp = importlib.util.spec_from_file_location("manga_ui_texts", _p)
+        _m = importlib.util.module_from_spec(_sp)
+        _sp.loader.exec_module(_m)
+        _t = getattr(_m, "UI_TEXTS", None)
+        return _t if isinstance(_t, dict) else {}
+    except Exception as _e:
+        try:
+            print("[UI_TEXTS] خطا در خواندنِ manga_sections/05_ui_texts.py — "
+                  "متن‌های پیش‌فرض استفاده میشوند:", _e)
+        except Exception:
+            pass
+        return {}
+
+UI_TEXTS = _load_ui_texts()
+
+def TX(k, d=None):
+    try:
+        v = UI_TEXTS.get(k, d)
+        return d if v is None else v
+    except Exception:
+        return d
+
+def _ui_t_script():
+    try:
+        _j = json.dumps(UI_TEXTS, ensure_ascii=False, separators=(",", ":"))
+        return "<script>window.UI_T=" + _j + ";</script>"
+    except Exception:
+        return ""
+
+def _ui_t_json_file():
+    try:
+        return json.dumps(UI_TEXTS, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        return ""
+
+
+_UT_JS_HELPER = (
+    "<script>function UT(k,d){try{var t=window.UI_T;return (t&&t[k]!=null)?t[k]:d}"
+    "catch(e){return d}}"
+    "(function(){function p(){try{"
+    "if(!window.UI_T)return;"
+    "var q=function(s){return document.querySelector(s)},e;"
+    "e=q('.bar .t');if(e)e.textContent=UT('rdr.live_title',e.textContent);"
+    "e=q('#hF');if(e)e.textContent=UT('rdr.wait_first',e.textContent);"
+    "e=q('#hD');if(e)e.textContent=UT('rdr.wait_debug',e.textContent);"
+    "e=q('#mtoggle');if(e){e.title=UT('rdr.t_mode',e.title);if(e.textContent)e.textContent=UT('rdr.debug',e.textContent);}"
+    "e=q('#zo');if(e)e.title=UT('rdr.t_small',e.title);"
+    "e=q('#zi');if(e)e.title=UT('rdr.t_big',e.title);"
+    "e=q('#zf');if(e){e.title=UT('rdr.t_fit',e.title);if(e.textContent=='\u067e\u0647\u0646\u0627')e.textContent=UT('rdr.zfit',e.textContent);}"
+    "e=q('#cmpT');if(e)e.textContent=UT('rdr.page','\u0635\u0641\u062d\u0647\u0654 ')+'\u06f1';"
+    "e=q('#sbub');if(e)e.textContent=UT('rdr.page','\u0635\u0641\u062d\u0647\u0654 ')+'\u06f1';"
+    "e=q('#fab');if(e){if(e.textContent)e.textContent=UT('rdr.menu',e.textContent);e.setAttribute('aria-label',UT('rdr.menu',e.getAttribute('aria-label')||''));}"
+    "e=q('.cmp-lab.b');if(e)e.textContent=UT('cmp.before',e.textContent);"
+    "e=q('.cmp-lab.a');if(e)e.textContent=UT('cmp.after',e.textContent);"
+    "e=q('[data-act=close]');if(e)e.title=UT('rdr.btn_close',e.title);"
+    "e=q('[data-act=zoom-out]');if(e)e.title=UT('rdr.btn_zout',e.title);"
+    "e=q('[data-act=zoom-in]');if(e)e.title=UT('rdr.btn_zin',e.title);"
+    "e=q('[data-act=zoom-fit]');if(e)e.title=UT('rdr.t_fit',e.title);"
+    "e=q('[data-act=fs]');if(e)e.title=UT('rdr.btn_fs',e.title);"
+    "e=q('#sprev');if(e)e.title=UT('rdr.prev_page',e.title);"
+    "e=q('#snext');if(e)e.title=UT('rdr.next_page',e.title);"
+    "var rl=document.querySelectorAll('.rlab span');"
+    "if(rl.length==2){rl[0].textContent=UT('rdr.last',rl[0].textContent);rl[1].textContent=UT('rdr.first',rl[1].textContent);}"
+    "}catch(err){}}"
+    "if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',p)}else{p()}})();</script>")
+
+# reading companion shown in both readers
+_NEKO_JS = r"""/* Neko2D v16 — خوراکی، پروانه، برف و گلبرگ، سطح علاقه، پیژامهٔ شب — هم‌خوانِ Live2D-سبک با همان طراحیِ مرجع (شیتِ «LIVE2D MODEL DESIGN»).
+   روش: خودِ تصویرِ کاراکتر روی یک مشِ ۲۸×۵۶ (WebGL) سوار شده و با «دفورمرها» مثلِ Live2D تغییرشکل می‌دهد:
+   چرخشِ سه‌بعدیِ سر (پارالاکس)، پلک‌زدنِ واقعی، دهانِ متحرک، نفس، تابِ مو/دُم/گوش با فیزیکِ فنری.
+   استفاده:  Neko2D.init({ scroller: el|null, page: function(){ return [cur, total]; }, ut: UT })
+   ES5 خالص. */
+(function () {
+  'use strict';
+  if (window.Neko2D) return;
+
+  var IMG_W = 470, IMG_H = 962, OX = 80, OY = 28, MW = 630, MH = 1010;
+  var BASE_SRC = 'data:image/webp;base64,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';
+  var PATCH_SRC = 'data:image/webp;base64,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';
+  var ARMS_SRC = 'data:image/webp;base64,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';
+  var BACK_SRC = 'data:image/webp;base64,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';
+  var SH_L = [132, 318], EL_L = [95, 468], SH_R = [338, 318], EL_R = [375, 468];
+  var PATCH = [164, 138, 310, 214];
+  var EYE_L = [198, 162, 21, 14], EYE_R = [271, 160, 20, 13], MOUTH = [236, 202];
+  var NECK = [238, 240], HIP = [238, 645], TAIL_ROOT = [336, 644], EAR_LB = [157, 78], EAR_RB = [299, 74];
+
+  var FAD = '\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9';
+  function fa(v) { return String(v).replace(/[0-9]/g, function (d) { return FAD[+d]; }); }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function sstep(a, b, x) { var t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+  function now() { return Date.now(); }
+  function LSget(k, d) { try { var v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } }
+  function LSset(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+
+  var SAY = {
+    ear: ['گوشم! گوشم حساسه!', 'نیااا، گوشمو نکش!'],
+    paw: ['بزن قدش! 🐾', 'پنجه به پنجه!', 'هایفایو!'],
+    sway: ['هوم هوم~ چه حالی!', 'آروم آروم…'],
+    stretch: ['آآآخیش… کش‌وقوس!', 'بدنم خشک شده بود~', 'کششش… آخیش!', 'خستگیم دررفت!'],
+    box: ['پنجهٔ گربه‌ای! شیت شیت!', 'بیا جلو اگه جرئت داری!'],
+    scratch: ['هومم… این کلمه یعنی چی؟', 'یه لحظه فکر کنم…'],
+    nekopaw: ['بیا اینجا~ شانس میارم!', 'میو میو، بیا بیا~'],
+    love: ['دوستت دارم خواننده‌جان! 💗', 'یه قلب گنده برات!'],
+    yarn: ['کاموااا! مال منه!', 'بیا اینجا توپ کوچولو!', 'می‌گیرمت! میو!'],
+    catch: ['گرفتمش! 🧶', 'پنجهٔ من سریع‌تره!', 'دوباره بندازش!'],
+    reread: ['چی شد؟ چیزی جا موند؟', 'برگشتی عقب؟ بذار منم ببینم!', 'این صفحه رو دوباره می‌خونی؟'],
+    brk: ['۲۰ دقیقه شد! چشمات خسته نشد؟', 'یه استراحت کوچیک، بعد ادامه می‌دیم~', 'پلک بزن، آب بخور، من اینجام!'],
+    outfit: ['لباسم رو عوض کردم! چطوره؟', 'یه استایل تازه~', 'این یکی بهم میاد؟', 'امروز این مدلی‌ام!'],
+    book: ['یکی بود یکی نبود، یه گربهٔ کوچولو بود…', 'وای این قسمت هیجان‌انگیزه!', 'قهرمان داستان داره می‌ره جنگل…', 'هوم، این کلمه یعنی چی؟', 'فقط یه صفحهٔ دیگه، قول می‌دم!', 'آخ جون، دوستش رو پیدا کرد!'],
+    snack: ['ممنون! خوشمزه‌ست~', 'نام نام نام…', 'این بهترینه!', 'یه گاز دیگه؟', 'ماهیِ بیسکویتی! ملچ ملوچ…', 'هیشکی ندید! تو هم ندیدی!', 'یکی هم واسه تو؟ … نه تموم شد!'],
+    mile: ['ربعش رو خوندی! آفرین~', 'نصفش رفت! ادامه بده', 'سه‌ربعش تموم شد، نزدیکی!', 'تمومش کردی! قهرمانی! 🎉'],
+    jump: ['هوپ!', 'ببین چقدر می‌پرم!'],
+    spin: ['چرخ چرخ عباسی~', 'ویییی!'],
+    walk: ['یه کم قدم بزنم…', 'تاپ تاپ تاپ~'],
+    hello_m: ['صبح بخیر! بریم بخونیم؟', 'صبحت بخیر~ چایی آماده‌ست؟'],
+    hello_d: ['سلام! بریم بخونیم؟', 'اومدی؟ منتظرت بودم!'],
+    hello_e: ['عصر بخیر! یه فصلِ دیگه؟', 'سلام سلام! بشینیم بخونیم~'],
+    hello_n: ['دیروقته‌ها… فقط یه فصل!', 'شب بخیر~ آروم بخونیم.'],
+    pat: ['میییو~', 'خرخر… همینجا رو بخارون!', 'آخ جون، بیشتر!', 'دلم برات تنگ شده بود~', 'نیااا~'],
+    poke: ['هوی! لپمو نکش!', 'لپ من خمیر نیست ها!', 'اِه! چیکار می‌کنی؟!'],
+    tickle: ['هاهاها! قلقلکم نده!', 'وای نه! هاهاها!', 'بسه! بسه! هاها!'],
+    tail: ['دُمم رو ول کن!', 'هیسسس! دُم ممنوعه!', 'اون دُمِ منه نه طناب!'],
+    body: ['هوم؟', 'چیزی شده؟', 'جانم؟', 'من اینجام~'],
+    read: ['ورق بزن دیگه!', 'اوه، ادامه‌ش چیه؟!', 'این صحنه عالیه…', 'وای این قسمتو دوست دارم!', 'این ترجمه رو خودم بهتر می‌گفتم!', 'حواست به حبابها هست؟'],
+    fast: ['واای! چه تند!', 'یواش‌تر! نرسیدم بخونم!', 'ووووش!'],
+    stress: ['داره تموم میشه… نه!', 'وای آخرشه! استرس گرفتم!', 'آخرش چی میشه؟!'],
+    sad: ['تموم شد؟… چپترِ بعدی کو؟', 'نههه، کاش ادامه داشت…', 'دلم واسه داستان تنگ میشه…'],
+    yawn: ['خمووووام…', 'چشمام سنگین شدن…', 'یه چرتِ کوچولو…'],
+    wake: ['خواب نبودم ها!', 'من؟! فقط چشمام استراحت می‌کرد!', 'اِ! بیدارم! بیدارم!'],
+    sing: ['لالالا~', 'هوم هوم هوم~', 'نیا نیا نیا~ ♪'],
+    dance: ['رقصِ گربه‌ای!', 'بزن بریم!', 'یک، دو، سه، میو!'],
+    look: ['این صدا چی بود؟', 'هوم… کسی اونجاست؟', 'یه چیزی تکون خورد!'],
+    shy: ['خیلی نگاه نکن… خجالت می‌کشم!', 'وای! چرا اینجوری نگام می‌کنی؟!', 'نگاه نکن~'],
+    shyhide: ['زیاد نازم کردی… قایم میشم!', 'خجالت کشیدم! پیدام نمی‌کنی!'],
+    found: ['اِ پیدام کردی؟! زرنگی!', 'وا! از کجا فهمیدی؟!', 'باشه باشه، باختم!'],
+    annoy: ['وایسا وایسا، بسه!', 'خیلی شیطون شدی ها!', 'هی! اذیت نکن!'],
+    angry: ['آخ! چرا می‌زنی؟!', 'قهرم! هومف!', 'دیگه باهات حرف نمی‌زنم!'],
+    leave: ['خداحافظ! من رفتم!', 'قهرم، رفتم!'],
+    peek: ['…هنوز قهرم ها!', 'فقط اومدم ببینم چیکار می‌کنی…'],
+    back: ['باشه… بخشیدمت!', 'دلم تنگ شد، برگشتم~'],
+    held: ['اِ! کجا می‌بری منو؟!', 'وای! بذارم زمین!', 'پرواز می‌کنمممم!'],
+    land: ['هوپ! فرود اومدم!', 'جای خوبیه اینجا~'],
+    dizzy: ['سرم گیج میره…', 'دنیا داره می‌چرخه…', 'یه بارِ دیگه نندازی ها!'],
+    wink: ['😉', 'رازِ بینِ خودمون~', 'هه هه~'],
+    page: ['یه صفحهٔ تازه رسید!', 'صفحهٔ جدید! بخونیم!'],
+    menu: ['چیکار کنم؟', 'دستور بده~'],
+    size: ['اندازه‌م عوض شد!', 'چطوره؟'],
+    hide: ['باشه، میرم استراحت. پنجه رو بزن برمی‌گردم!'],
+    unhide: ['سلام دوباره!', 'برگشتم~']
+  };
+
+  var CSS = '' +
+    '#nk2d{position:fixed;z-index:57;right:2px;top:50px;width:128px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;transition:opacity .35s;transform-origin:50% 80%}' +
+    '#nk2d canvas{display:block;width:100%;height:auto;cursor:grab;filter:drop-shadow(0 4px 10px rgba(0,0,0,.35))}' +
+    '#nk2d.drag canvas{cursor:grabbing}' +
+    '#nk2d.glide{transition:left .8s cubic-bezier(.3,1.2,.5,1),top .8s cubic-bezier(.3,1.2,.5,1),opacity .4s,transform .6s}' +
+    '#nk2d.away{opacity:0;pointer-events:none}' +
+    '#nk2d.off{display:none}' +
+    '@media (min-width:768px){#nk2d{top:auto;bottom:96px;right:14px}}' +
+    '.nk-say{position:absolute;bottom:calc(100% - 22px);right:6px;max-width:190px;width:max-content;background:#fff;color:#24222b;border-radius:14px;padding:6px 11px;font:500 12.5px/1.55 Vazirmatn,Sahel,Tahoma,sans-serif;direction:rtl;text-align:right;box-shadow:0 5px 16px rgba(0,0,0,.3);opacity:0;transform:translateY(6px) scale(.9);transition:opacity .2s,transform .2s;pointer-events:none;z-index:2}' +
+    '.nk-say.show{opacity:1;transform:none}' +
+    '.nk-say:after{content:"";position:absolute;bottom:-5px;right:22px;width:10px;height:10px;background:#fff;transform:rotate(45deg)}' +
+    '#nk2d.sl .nk-say{right:auto;left:6px}#nk2d.sl .nk-say:after{right:auto;left:22px}' +
+    '#nk2d.sd .nk-say{bottom:auto;top:calc(100% + 8px)}#nk2d.sd .nk-say:after{bottom:auto;top:-5px}' +
+    '.nk-pill{position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:-12px;background:rgba(16,16,22,.88);color:#eef0f6;border:1px solid rgba(255,255,255,.13);border-radius:10px;padding:1px 9px;font:600 11px/1.6 Vazirmatn,Sahel,Tahoma,sans-serif;white-space:nowrap;direction:rtl;pointer-events:none;transition:opacity .4s}' +
+    '.nk-pill span{unicode-bidi:isolate;direction:rtl}.nk-pill.dim{opacity:0}#nk2d.sd .nk-pill{opacity:0}' +
+    '#nk2d-menu{position:fixed;z-index:86;display:none;grid-template-columns:repeat(5,52px);gap:6px;padding:10px;background:rgba(20,20,28,.94);border:1px solid rgba(255,255,255,.12);border-radius:18px;box-shadow:0 10px 30px rgba(0,0,0,.5);direction:rtl;font-family:Vazirmatn,Sahel,Tahoma,sans-serif}' +
+    '#nk2d-menu.show{display:grid}' +
+    '#nk2d-menu .nk-h{grid-column:1/-1;color:#cfd3dd;font-size:12px;text-align:center;padding-bottom:2px}' +
+    '#nk2d-menu button{all:unset;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0;border-radius:12px;background:rgba(255,255,255,.06);color:#e9ebf2;font-size:10.5px}' +
+    '#nk2d-menu button:active,#nk2d-menu button:hover{background:rgba(120,170,255,.22)}' +
+    '#nk2d-menu button b{font-size:20px;line-height:1.1;font-weight:400}' +
+    '#nk2d-back{position:fixed;z-index:57;right:0;top:42%;width:30px;height:44px;border-radius:16px 0 0 16px;background:rgba(30,30,38,.88);border:1px solid rgba(255,255,255,.15);border-right:0;display:none;align-items:center;justify-content:center;cursor:pointer;font-size:17px;color:#fff}' +
+    '#nk2d-back.show{display:flex}';
+
+  CSS += '#nk2d .nk-fx{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}';
+  CSS += '#nk-yarn{position:fixed;z-index:58;width:46px;height:46px;border-radius:50%;cursor:grab;touch-action:none;display:none;box-shadow:0 6px 14px rgba(0,0,0,.35),inset -6px -8px 14px rgba(0,0,0,.25);background:repeating-conic-gradient(from 20deg,#ff8fb3 0 14deg,#ff6f9c 14deg 28deg,#ffb3c9 28deg 42deg)}' +
+    '#nk-yarn:after{content:"";position:absolute;inset:5px;border-radius:50%;background:repeating-radial-gradient(circle at 35% 35%,transparent 0 5px,rgba(160,30,80,.35) 5px 7px)}' +
+    '#nk-yarn.on{display:block}#nk-yarn:active{cursor:grabbing}';
+
+  var api = { init: init };
+  window.Neko2D = api;
+
+  function init(opts) {
+    if (api._on) return api;
+    api._on = true;
+    opts = opts || {};
+    var UTf = typeof opts.ut === 'function' ? opts.ut : null;
+    function L(key) { var d = SAY[key] || ['…']; if (UTf) { try { var r = UTf('neko.' + key, d); if (r && r.length) return r; } catch (e) {} } return d; }
+    var reduced = false;
+    try { reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+
+    /* ---------- DOM ---------- */
+    var st = document.createElement('style'); st.textContent = CSS; document.head.appendChild(st);
+    var root = document.createElement('div'); root.id = 'nk2d';
+    root.setAttribute('title', 'هم‌خوان — سر را نوازش کن، لپ/شکم/دُم/گوش فرق دارن! بکش و پرت کن، نگه‌داشتن = منو');
+    var cv = document.createElement('canvas');
+    var fxc = document.createElement('canvas'); fxc.className = 'nk-fx';
+    var sayEl = document.createElement('div'); sayEl.className = 'nk-say';
+    var pill = document.createElement('div'); pill.className = 'nk-pill';
+    root.appendChild(sayEl); root.appendChild(cv); root.appendChild(fxc); root.appendChild(pill);
+    document.body.appendChild(root);
+    var menu = document.createElement('div'); menu.id = 'nk2d-menu'; document.body.appendChild(menu);
+    var backBtn = document.createElement('div'); backBtn.id = 'nk2d-back'; backBtn.textContent = '🐾'; document.body.appendChild(backBtn);
+    var yarnEl = document.createElement('div'); yarnEl.id = 'nk-yarn'; yarnEl.title = 'کاموا — بکش و پرتش کن!'; document.body.appendChild(yarnEl);
+    var fx2 = fxc.getContext('2d');
+
+    var SIZES = [0.8, 1, 1.3];
+    var sizeI = LSget('nk2dSize', 1); if (!(sizeI >= 0 && sizeI <= 2)) sizeI = 1;
+    var soundOn = !!LSget('nk2dSound', false);
+    var aff = LSget('nk2dAff', 0) | 0;
+    var cssW = 110, cssH = 198, dpr = 1;
+    function layout() {
+      var base = window.innerWidth >= 768 ? 122 : 94;
+      cssW = Math.round(base * SIZES[sizeI]); cssH = Math.round(cssW * MH / MW);
+      dpr = Math.min(2.5, window.devicePixelRatio || 1);
+      root.style.width = cssW + 'px';
+      cv.width = fxc.width = Math.round(cssW * dpr); cv.height = fxc.height = Math.round(cssH * dpr);
+      cv.style.height = cssH + 'px';
+      if (gl) gl.viewport(0, 0, cv.width, cv.height);
+    }
+    function placeAt(x, y) {
+      x = clamp(x, -cssW * 0.25, window.innerWidth - cssW * 0.75);
+      y = clamp(y, 30, window.innerHeight - cssH - 20);
+      root.style.left = x + 'px'; root.style.top = y + 'px'; root.style.right = 'auto'; root.style.bottom = 'auto';
+    }
+    function rect() { return root.getBoundingClientRect(); }
+    function savePos() { var r = rect(); LSset('nk2dPos', { fx: (r.left + r.width / 2) / window.innerWidth, fy: (r.top + r.height / 2) / window.innerHeight }); }
+
+    /* ---------- پارامترها (مثلِ پارامترهای Live2D) ---------- */
+    var P = { ax: 0, ay: 0, az: 0, bx: 0, hop: 0, lean: 0, sq: 0, lidL: 0, lidR: 0, mOpen: 0, blush: 0, earT: 0, tailWag: 1, legs: 0, shake: 0, shL: 0, elL: 0, shR: 0, elR: 0, lgL: 0, lgR: 0, liftL: 0, liftR: 0, shift: 0, footL: 0, footR: 0, tailAmp: 1 };
+    var flip = 1, facing = 1, turnA = 0, showBack = false, reactT0 = 0, walkDir = -1;
+    var T = {}; for (var k0 in P) T[k0] = P[k0];
+    var hapL = 0, hapR = 0, mouthMode = 0, spiral = false, blinkLid = 0;
+    var tm = 0, breath = 0;
+    function Spring(k, d) { this.v = 0; this.x = 0; this.k = k; this.d = d; }
+    Spring.prototype.step = function (target) { this.v += (target - this.x) * this.k; this.v *= this.d; this.x += this.v; return this.x; };
+    var spHairL = new Spring(0.032, 0.925), spHairR = new Spring(0.032, 0.925), spTail = new Spring(0.05, 0.91), spEarL = new Spring(0.22, 0.72), spEarR = new Spring(0.22, 0.72), spHem = new Spring(0.06, 0.89);
+    var spBang = new Spring(0.10, 0.84), spLockL = new Spring(0.06, 0.90), spLockR = new Spring(0.06, 0.90), spChest = new Spring(0.14, 0.80);
+    var spinFlare = 0; turnA = 0;
+    function shoveAll(dx, dy) { // dx/dy به پیکسلِ تصویر
+      spHairL.v += dx * 0.16; spHairR.v += dx * 0.16; spTail.v += dx * 0.004 + dy * 0.002; spHem.v += dx * 0.09;
+      spEarL.v += dy * 0.008; spEarR.v += dy * 0.008;
+      spBang.v += dx * 0.07; spLockL.v += dx * 0.16 + dy * 0.03; spLockR.v += dx * 0.16 + dy * 0.03; spChest.v += dy * 0.05;
+    }
+
+    /* ---------- مش و وزنها ---------- */
+    var COLS = 36, ROWS = 72, NV = (COLS + 1) * (ROWS + 1);
+    var V0 = new Float32Array(NV * 2), UV = new Float32Array(NV * 2), POS = new Float32Array(NV * 2);
+    var W = { head: new Float32Array(NV), depth: new Float32Array(NV), back: new Float32Array(NV), earL: new Float32Array(NV), earR: new Float32Array(NV),
+      hairL: new Float32Array(NV), hairR: new Float32Array(NV), tail: new Float32Array(NV), tailB: new Float32Array(NV), body: new Float32Array(NV),
+      breath: new Float32Array(NV), backHair: new Float32Array(NV), legL: new Float32Array(NV), legR: new Float32Array(NV), legLow: new Float32Array(NV), bang: new Float32Array(NV), lockL: new Float32Array(NV), lockR: new Float32Array(NV), chest: new Float32Array(NV), torso: new Float32Array(NV), hem: new Float32Array(NV) };
+    (function buildMesh() {
+      var i = 0;
+      for (var r = 0; r <= ROWS; r++) for (var c = 0; c <= COLS; c++) {
+        var u = c / COLS, v = r / ROWS, x = u * IMG_W, y = v * IMG_H;
+        UV[i * 2] = u; UV[i * 2 + 1] = v; V0[i * 2] = x; V0[i * 2 + 1] = y;
+        var dx = (x - 236) / 62, dy = (y - 168) / 70, dF = Math.sqrt(dx * dx + dy * dy);
+        var cen = sstep(130, 190, Math.abs(x - 238)), endY = 262 + cen * 150;
+        var wh = 1 - sstep(224, endY, y);
+        W.head[i] = wh;
+        W.depth[i] = Math.max(0, 1 - dF * dF);
+        W.back[i] = clamp(dF - 1, 0, 1);
+        var de = Math.sqrt((x - 146) * (x - 146) + (y - 50) * (y - 50));
+        W.earL[i] = (1 - sstep(22, 48, de)) * (1 - sstep(80, 96, y));
+        de = Math.sqrt((x - 309) * (x - 309) + (y - 44) * (y - 44));
+        W.earR[i] = (1 - sstep(22, 48, de)) * (1 - sstep(78, 94, y));
+        var vy = Math.pow(sstep(110, 610, y), 1.3);
+        W.hairL[i] = (1 - sstep(92, 158, x)) * vy;
+        W.hairR[i] = sstep(314, 378, x) * vy * (1 - sstep(628, 650, y) * sstep(330, 345, x));
+        var tw = sstep(336, 350, x) * sstep(628, 642, y);
+        W.tail[i] = tw;
+        var td = Math.sqrt((x - TAIL_ROOT[0]) * (x - TAIL_ROOT[0]) + (y - TAIL_ROOT[1]) * (y - TAIL_ROOT[1]));
+        W.tailB[i] = clamp(td / 120, 0, 1);
+        W.body[i] = 1 - sstep(610, 720, y);
+        W.breath[i] = clamp((645 - y) / 420, 0, 1);
+        var lw = sstep(655, 720, y);
+        W.legL[i] = lw * (1 - sstep(232, 246, x)); W.legR[i] = lw * sstep(232, 246, x); W.legLow[i] = sstep(770, 870, y);
+        W.bang[i] = sstep(55, 120, y) * (1 - sstep(140, 175, y)) * (1 - sstep(58, 95, Math.abs(x - 236)));
+        W.lockL[i] = (1 - sstep(14, 44, Math.abs(x - 168))) * sstep(145, 280, y) * (1 - sstep(320, 390, y));
+        W.lockR[i] = (1 - sstep(14, 44, Math.abs(x - 304))) * sstep(145, 280, y) * (1 - sstep(320, 390, y));
+        var cdx = (x - 236) / 95, cdy = (y - 365) / 80; W.chest[i] = Math.max(0, 1 - (cdx * cdx + cdy * cdy));
+        W.torso[i] = sstep(290, 420, y) * (1 - sstep(600, 660, y));
+        W.hem[i] = sstep(560, 610, y) * (1 - sstep(640, 680, y)) * (1 - W.tail[i]);
+        W.backHair[i] = (1 - sstep(120, 205, Math.abs(x - 236))) * sstep(90, 320, y) * (1 - sstep(600, 700, y));
+        i++;
+      }
+    })();
+    var IDX = new Uint16Array(COLS * ROWS * 6);
+    (function () { var n = 0; for (var r = 0; r < ROWS; r++) for (var c = 0; c < COLS; c++) {
+      var a = r * (COLS + 1) + c, b = a + 1, d = a + COLS + 1, e = d + 1;
+      IDX[n++] = a; IDX[n++] = b; IDX[n++] = d; IDX[n++] = b; IDX[n++] = e; IDX[n++] = d; } })();
+
+    function mkGrid(x0, y0, x1, y1, cols, rows) {
+      var n = (cols + 1) * (rows + 1), v0 = new Float32Array(n * 2), uv = new Float32Array(n * 2), k = 0, r, c;
+      for (r = 0; r <= rows; r++) for (c = 0; c <= cols; c++) { var x = x0 + (x1 - x0) * c / cols, y = y0 + (y1 - y0) * r / rows; v0[k * 2] = x; v0[k * 2 + 1] = y; uv[k * 2] = x / IMG_W; uv[k * 2 + 1] = y / IMG_H; k++; }
+      var idx = new Uint16Array(cols * rows * 6), m = 0;
+      for (r = 0; r < rows; r++) for (c = 0; c < cols; c++) { var a = r * (cols + 1) + c, b = a + 1, d = a + cols + 1, e = d + 1; idx[m++] = a; idx[m++] = b; idx[m++] = d; idx[m++] = b; idx[m++] = e; idx[m++] = d; }
+      return { n: n, v0: v0, uv: uv, idx: idx, pos: new Float32Array(n * 2) };
+    }
+    var ARM_L = mkGrid(0, 290, 172, 652, 16, 42), ARM_R = mkGrid(298, 290, 470, 652, 16, 42);
+    var BODY = { n: NV, v0: V0, uv: UV, idx: IDX, pos: POS };
+    // تابعِ تغییرشکل (پیکسلِ تصویر → فضای مدل)
+    function rotAbout(x, y, px, py, a) { var c = Math.cos(a), s = Math.sin(a); var X = x - px, Y = y - py; return [px + X * c - Y * s, py + X * s + Y * c]; }
+    function deform(x, y, i) {
+      var w, p;
+      var eL = spEarL.x, eR = spEarR.x;
+      if (i < 0) { // نقطهٔ دلخواه (برای افکتها) — وزنها تقریبی
+        w = { legLow: 0, bang: 0, lockL: 0, lockR: 0, chest: 0, torso: 0, backHair: 0, head: y < 250 ? 1 : 0, depth: 0.8, back: 0, earL: 0, earR: 0, hairL: 0, hairR: 0, tail: 0, tailB: 0, body: 1, breath: clamp((645 - y) / 420, 0, 1), legL: 0, legR: 0, legLow: 0, hem: 0 };
+      } else w = null;
+      function g(k) { return w ? w[k] : W[k][i]; }
+      var wEL = g('earL'), wER = g('earR');
+      if (wEL > 0) { p = rotAbout(x, y, EAR_LB[0], EAR_LB[1], -eL * wEL); x = p[0]; y = p[1]; }
+      if (wER > 0) { p = rotAbout(x, y, EAR_RB[0], EAR_RB[1], eR * wER); x = p[0]; y = p[1]; }
+      var wh = g('head');
+      if (wh > 0) {
+        var dp = g('depth'), bk = g('back');
+        x += wh * P.ax * (11 * dp - 5 * bk);
+        y += wh * P.ay * (8 * dp - 3 * bk);
+        if (dp > 0) x += wh * P.ax * 2.5 * dp * ((x - 236) / 62) * -1; // فشردگیِ سمتِ دور
+        p = rotAbout(x, y, NECK[0], NECK[1], P.az * wh); x = p[0]; y = p[1];
+      }
+      var t = tm;
+      var hl = g('hairL'), hr = g('hairR');
+      var tip = sstep(230, 640, y); // هرچه پایین‌تر، تابِ مو بیشتر (موجِ رونده از ریشه تا نوک)
+      if (hl > 0) { x += hl * (spHairL.x * (0.3 + 0.7 * tip) - spinFlare * 13 * tip + Math.sin(t * 2.0 - y * 0.016) * (2.5 + 6.5 * tip) + Math.sin(t * 3.1 - y * 0.027 + 1.3) * (1 + 2.6 * tip)); y += hl * Math.cos(t * 1.7 - y * 0.014) * 2.4 * tip; }
+      if (hr > 0) { x += hr * (spHairR.x * (0.3 + 0.7 * tip) + spinFlare * 13 * tip + Math.sin(t * 1.9 - y * 0.016 + 1.9) * (2.5 + 6.5 * tip) + Math.sin(t * 3.0 - y * 0.027 + 3.4) * (1 + 2.6 * tip)); y += hr * Math.cos(t * 1.6 - y * 0.014 + 2.1) * 2.4 * tip; }
+      var wbg = g('bang'); if (wbg > 0) x += wbg * (spBang.x + Math.sin(t * 2.3 + x * 0.045) * 1.8);
+      var wl1 = g('lockL'), wl2 = g('lockR');
+      if (wl1 > 0) x += wl1 * (spLockL.x + Math.sin(t * 2.4 - y * 0.02) * 3.6);
+      if (wl2 > 0) x += wl2 * (spLockR.x + Math.sin(t * 2.3 - y * 0.02 + 2.2) * 3.6);
+      if (showBack) { var wb2 = g('backHair'); if (wb2 > 0) x += wb2 * ((spHairL.x + spHairR.x) * 0.4 + Math.sin(t * 2.1 - y * 0.015) * (2 + 7 * tip)); }
+      var wc = g('chest'); if (wc > 0) { y += wc * (-breath * 1.8 + spChest.x); x = 236 + (x - 236) * (1 + wc * (breath * 0.006 + spChest.x * 0.002)); }
+      var wt = g('torso'); if (wt > 0) x += wt * (spHem.x * 0.55 + Math.sin(t * 1.4 - y * 0.012) * 1.1);
+      var tw = g('tail');
+      if (tw > 0) {
+        var ang = (spTail.x + Math.sin(t * (1.2 + P.tailWag * 1.6)) * 0.12 * P.tailWag * P.tailAmp + Math.sin(t * 2.7) * 0.03 * P.tailAmp) * tw * g('tailB');
+        p = rotAbout(x, y, TAIL_ROOT[0], TAIL_ROOT[1], ang); x = p[0]; y = p[1];
+      }
+      var hm = g('hem'); if (hm > 0) { x += hm * (spHem.x + Math.sin(t * 2.1 - x * 0.02) * 2.2); y += hm * spinFlare * -7; }
+      var ll = g('legL'), lr = g('legR');
+      var lw = g('legLow');
+      if (ll > 0) { p = rotAbout(x, y, 205, 690, ll * P.lgL); x = p[0]; y = p[1]; if (lw > 0) { y -= lw * P.liftL * 46; x += lw * (P.footL * 24 - P.liftL * 6); } }
+      if (lr > 0) { p = rotAbout(x, y, 272, 690, -lr * P.lgR); x = p[0]; y = p[1]; if (lw > 0) { y -= lw * P.liftR * 46; x += lw * (P.footR * 24 + P.liftR * 6); } }
+      return bodyGlobal(x, y, g('body'), g('breath'));
+    }
+    function bodyGlobal(x, y, wb, wbr) {
+      var p;
+      if (wb > 0) {
+        y -= wbr * breath * 2.2;
+        p = rotAbout(x, y, HIP[0], HIP[1], P.bx * wb); x = p[0]; y = p[1];
+        if (P.shake) x += Math.sin(tm * 60) * P.shake * wb;
+      }
+      // کلِ بدن: پرش، خم، فشردگی، برگشتن به جهتِ حرکت و چرخشِ دورِ محورِ عمودی (با نمای پشت)
+      var fy = IMG_H, tc = Math.cos(turnA), ts = Math.sin(turnA);
+      var depth = 20 * Math.exp(-Math.pow((y - 185) / 95, 2)) + 13 * Math.exp(-Math.pow((y - 390) / 150, 2)); // صورت/سینه جلوترند: نیم‌رخ واقعی‌تر
+      y = fy + (y - fy) * (1 - P.sq * 0.06);
+      x = IMG_W / 2 + ((x - IMG_W / 2) * tc + depth * ts) * (1 + P.sq * 0.04) * flip;
+      p = rotAbout(x, y, IMG_W / 2, fy, P.lean); x = p[0] + P.shift; y = p[1] + P.hop - (1 - Math.abs(flip)) * 12;
+      return [x + OX, y + OY];
+    }
+    // دست‌ها: لایهٔ جدا با استخوانِ شانه و آرنج (sh مثبت = بالا/بیرون، el مثبت = خم به داخل/بالا)
+    var ancL = [0, 0], ancR = [0, 0];
+    function armAnchors() { var q = deform(SH_L[0], SH_L[1], -1); ancL = q; q = deform(SH_R[0], SH_R[1], -1); ancR = q; }
+    function armDeform(x, y, side) {
+      var S = side < 0 ? SH_L : SH_R, E = side < 0 ? EL_L : EL_R, A = side < 0 ? ancL : ancR;
+      var sh = side < 0 ? P.shL : P.shR, el = side < 0 ? P.elL : P.elR;
+      var sw = Math.sin(tm * 1.9 + (side < 0 ? 0 : 1.4)) * 0.028;
+      var lag = (side < 0 ? spHairL.x : spHairR.x) * 0.005 + Math.sin(tm * 2.2 + (side < 0 ? 0.7 : 2.1)) * 0.03; // پس‌لرزشِ ساعد
+      var shRot = (sh + sw) * (side < 0 ? 1 : -1), elRot = clamp(el * (side < 0 ? -1 : 1), -1.85, 1.85);
+      var wf = sstep(E[1] - 85, E[1] + 60, y), ws = sstep(S[1] - 75, S[1] + 15, y), p; // خمِ نرم، بدونِ شکستِ تیزِ آرنج/شانه
+      p = rotAbout(x, y, E[0], E[1], (elRot + lag) * wf * wf); x = p[0]; y = p[1];
+      p = rotAbout(x, y, S[0], S[1], (shRot + (P.lean + P.bx) * 0.55) * ws); x = p[0]; y = p[1];
+      var dx = ((x - S[0]) * Math.cos(turnA) + 10 * Math.sin(turnA)) * flip, dy = y - S[1];
+      var bx = bodyGlobal(x, y, 1, 0);
+      return [ws * (A[0] + dx) + (1 - ws) * bx[0], ws * (A[1] + dy) + (1 - ws) * bx[1]];
+    }
+
+
+    /* ---------- WebGL ---------- */
+    var gl = null, prog = null, aPl = 0, aTl = 0, U = {}, texBase = null, texPatch = null, texArms = null, texBack = null, ready = 0;
+    var imgBase = new Image(), imgPatch = new Image(), imgArms = new Image(), imgBack = new Image();
+    var VS = 'attribute vec2 aP;attribute vec2 aT;uniform vec2 uM;varying vec2 vT;void main(){vT=aT;gl_Position=vec4(aP.x/uM.x*2.0-1.0,1.0-aP.y/uM.y*2.0,0.0,1.0);}';
+    var FS = [
+      'precision mediump float;varying vec2 vT;uniform sampler2D uTex;uniform sampler2D uPat;uniform vec2 uSize;uniform vec4 uPR;',
+      'uniform vec4 uEL;uniform vec4 uER;uniform float uLidL;uniform float uLidR;uniform float uHapL;uniform float uHapR;uniform float uMouth;uniform float uMO;uniform float uBlush;uniform float uFace;uniform float uShade;uniform vec3 uTint;uniform vec3 uHair;uniform vec3 uSock;uniform vec3 uEye;',
+      'vec4 pat(vec2 p){vec2 q=(p-uPR.xy)/(uPR.zw-uPR.xy);return texture2D(uPat,q);}',
+      'float band(float d,float w){return 1.0-smoothstep(w*0.5,w*0.5+1.0,abs(d));}',
+      'vec4 eye(vec4 col,vec2 p,vec4 E,float lid,float hap){vec2 q=(p-E.xy)/E.zw;if(abs(q.x)>1.2||abs(q.y)>1.25)return col;',
+      ' vec3 lash=vec3(0.22,0.15,0.2)*col.a;vec4 sk=pat(p);',
+      ' if(hap>0.5){float yc=0.35-0.8*(1.0-q.x*q.x);vec4 c=sk;float on=band((q.y-yc)*E.w,2.8)*(1.0-smoothstep(0.85,1.0,abs(q.x)));c.rgb=mix(c.rgb,lash,on);return c;}',
+      ' if(lid<0.02)return col;if(lid>1.5)return sk;',
+      ' float yl=mix(-1.05,0.3,clamp(lid,0.0,1.0))+0.3*(1.0-q.x*q.x)*smoothstep(0.7,1.0,lid);',
+      ' vec4 c=(q.y<yl)?sk:col;float on=band((q.y-yl)*E.w,2.6)*(1.0-smoothstep(0.88,1.02,abs(q.x)))*smoothstep(0.02,0.15,lid);',
+      ' c.rgb=mix(c.rgb,lash,on);return c;}',
+      'float sdE(vec2 q,vec2 r){float k=length(q/r);return (k-1.0)*min(r.x,r.y);}',
+      'vec4 mouth(vec4 col,vec2 p){if(uMouth<0.5)return col;vec2 q=p-vec2(236.0,202.0);if(abs(q.x)>22.0||abs(q.y)>18.0)return col;',
+      ' vec4 c=pat(p);vec3 dk=vec3(0.5,0.14,0.2);vec3 ln=vec3(0.36,0.11,0.16);vec3 tg=vec3(0.95,0.55,0.62);float sd;float ins;',
+      ' if(uMouth<1.5){float w=7.0+uMO*3.5;float h=2.0+uMO*10.0;float top=-1.5-1.8*(q.x*q.x)/(w*w);',
+      '  sd=max(sdE(q-vec2(0.0,top),vec2(w,h)),top-q.y);ins=smoothstep(0.7,-0.7,sd);',
+      '  vec3 f=mix(dk,tg,smoothstep(top+h*0.45,top+h*0.75,q.y)*step(abs(q.x),w*0.75));c.rgb=mix(c.rgb,f,ins);',
+      '  c.rgb=mix(c.rgb,ln,band(sd,1.2));',
+      '  float fg=step(-4.6,q.x)*step(q.x,-1.6)*step(top,q.y)*step(q.y,top+2.8-abs(q.x+3.1)*1.6);c.rgb=mix(c.rgb,vec3(1.0),fg*step(0.15,uMO));return c;}',
+      ' if(uMouth<2.5){vec2 r=vec2(3.0+uMO*2.0,2.6+uMO*5.5);sd=sdE(q-vec2(0.0,r.y*0.5),r);ins=smoothstep(0.7,-0.7,sd);c.rgb=mix(c.rgb,dk,ins);c.rgb=mix(c.rgb,tg,ins*smoothstep(r.y*0.4,r.y*1.1,q.y));c.rgb=mix(c.rgb,ln,band(sd,1.2));return c;}',
+      ' if(uMouth<3.5){float d=q.y-1.3*sin(q.x*1.0);c.rgb=mix(c.rgb,ln,band(d,1.3)*step(abs(q.x),8.0));return c;}',
+      ' float d=q.y-(2.5-3.2*(1.0-(q.x*q.x)/49.0));c.rgb=mix(c.rgb,ln,band(d,1.4)*step(abs(q.x),7.0));return c;}',
+      'void main(){vec2 p=vT*uSize;vec4 col=texture2D(uTex,vT);',
+      ' if(uFace>0.5&&p.x>uPR.x&&p.x<uPR.z&&p.y>uPR.y&&p.y<uPR.w){col=eye(col,p,uEL,uLidL,uHapL);col=eye(col,p,uER,uLidR,uHapR);col=mouth(col,p);',
+      '  vec2 b1=(p-vec2(192.0,186.0))/vec2(26.0,13.0);vec2 b2=(p-vec2(282.0,183.0))/vec2(25.0,12.0);',
+      '  float bl=(exp(-dot(b1,b1)*1.6)+exp(-dot(b2,b2)*1.6))*uBlush*0.42;col.rgb=mix(col.rgb,vec3(1.0,0.48,0.58)*col.a,bl);}',
+      ' float lum=max(col.r,max(col.g,col.b));float sat=lum-min(col.r,min(col.g,col.b));',
+      ' if(p.y>245.0&&p.y<705.0&&lum>0.86*col.a&&sat<0.16*col.a)col.rgb*=uTint;',
+      ' bool hairZone=p.y<690.0&&(p.y<255.0||p.x<165.0||p.x>305.0||(p.x>145.0&&p.x<198.0)||(p.x>272.0&&p.x<330.0));',
+      ' if(hairZone&&lum>0.40*col.a&&lum<0.94*col.a&&sat<0.20*col.a)col.rgb*=uHair;',
+      ' if(p.y>748.0&&p.x>135.0&&p.x<335.0&&lum>0.42*col.a&&sat<0.20*col.a)col.rgb*=uSock;',
+      ' if(p.y>140.0&&p.y<190.0&&p.x>170.0&&p.x<300.0&&col.b>col.r+0.07*col.a&&col.b>=col.g)col.rgb*=uEye;',
+      ' col*=1.0-smoothstep(935.0,962.0,p.y);col.rgb*=uShade;gl_FragColor=col;}'
+    ].join('\n');
+    function mkTex(img) {
+      var t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return t;
+    }
+    function setupGL() {
+      try { gl = cv.getContext('webgl', { premultipliedAlpha: true, alpha: true, antialias: true }) || cv.getContext('experimental-webgl'); } catch (e) { gl = null; }
+      if (!gl) return false;
+      function sh(type, src) { var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+      try {
+        prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('link');
+      } catch (e) { if (window.console) console.warn('Neko2D GL', e); gl = null; return false; }
+      gl.useProgram(prog);
+      ['uM', 'uTex', 'uPat', 'uSize', 'uPR', 'uEL', 'uER', 'uLidL', 'uLidR', 'uHapL', 'uHapR', 'uMouth', 'uMO', 'uBlush', 'uFace', 'uShade', 'uTint', 'uHair', 'uSock', 'uEye'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+      aPl = gl.getAttribLocation(prog, 'aP'); aTl = gl.getAttribLocation(prog, 'aT');
+      gl.enableVertexAttribArray(aPl); gl.enableVertexAttribArray(aTl);
+      [BODY, ARM_L, ARM_R].forEach(function (m) {
+        m.bp = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, m.bp); gl.bufferData(gl.ARRAY_BUFFER, m.pos, gl.DYNAMIC_DRAW);
+        m.bt = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, m.bt); gl.bufferData(gl.ARRAY_BUFFER, m.uv, gl.STATIC_DRAW);
+        m.bi = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.bi); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.idx, gl.STATIC_DRAW);
+      });
+      gl.uniform2f(U.uM, MW, MH); gl.uniform2f(U.uSize, IMG_W, IMG_H);
+      gl.uniform4f(U.uPR, PATCH[0], PATCH[1], PATCH[2], PATCH[3]);
+      gl.uniform4f(U.uEL, EYE_L[0], EYE_L[1], EYE_L[2], EYE_L[3]); gl.uniform4f(U.uER, EYE_R[0], EYE_R[1], EYE_R[2], EYE_R[3]);
+      gl.uniform1i(U.uTex, 0); gl.uniform1i(U.uPat, 1);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.activeTexture(gl.TEXTURE0); texBase = mkTex(imgBase); gl.bindTexture(gl.TEXTURE_2D, texBase);
+      gl.activeTexture(gl.TEXTURE1); texPatch = mkTex(imgPatch); gl.bindTexture(gl.TEXTURE_2D, texPatch);
+      gl.activeTexture(gl.TEXTURE0); texArms = mkTex(imgArms); texBack = mkTex(imgBack); gl.bindTexture(gl.TEXTURE_2D, texBase);
+      gl.viewport(0, 0, cv.width, cv.height);
+      return true;
+    }
+    var ctx2 = null; // جایگزینِ بی‌WebGL
+    cv.addEventListener('webglcontextlost', function (e) { e.preventDefault(); gl = null; ready = 0; }, false);
+    cv.addEventListener('webglcontextrestored', function () { if (setupGL()) ready = 4; }, false);
+
+    function drawMesh(m) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.bp); gl.bufferSubData(gl.ARRAY_BUFFER, 0, m.pos); gl.vertexAttribPointer(aPl, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.bt); gl.vertexAttribPointer(aTl, 2, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.bi); gl.drawElements(gl.TRIANGLES, m.idx.length, gl.UNSIGNED_SHORT, 0);
+    }
+    function renderModel() {
+      if (gl) {
+        var i, p;
+        for (i = 0; i < NV; i++) { p = deform(V0[i * 2], V0[i * 2 + 1], i); POS[i * 2] = p[0]; POS[i * 2 + 1] = p[1]; }
+        armAnchors();
+        for (i = 0; i < ARM_L.n; i++) { p = armDeform(ARM_L.v0[i * 2], ARM_L.v0[i * 2 + 1], -1); ARM_L.pos[i * 2] = p[0]; ARM_L.pos[i * 2 + 1] = p[1]; }
+        for (i = 0; i < ARM_R.n; i++) { p = armDeform(ARM_R.v0[i * 2], ARM_R.v0[i * 2 + 1], 1); ARM_R.pos[i * 2] = p[0]; ARM_R.pos[i * 2 + 1] = p[1]; }
+        gl.uniform1f(U.uLidL, P.lidL); gl.uniform1f(U.uLidR, P.lidR); gl.uniform1f(U.uHapL, hapL); gl.uniform1f(U.uHapR, hapR);
+        gl.uniform1f(U.uMouth, mouthMode); gl.uniform1f(U.uMO, P.mOpen); gl.uniform1f(U.uBlush, P.blush);
+        gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform1f(U.uShade, 0.8 + 0.2 * Math.abs(Math.cos(turnA))); gl.uniform3f(U.uTint, outfit.tint[0], outfit.tint[1], outfit.tint[2]); gl.uniform3f(U.uHair, outfit.hair[0], outfit.hair[1], outfit.hair[2]); gl.uniform3f(U.uSock, outfit.sock[0], outfit.sock[1], outfit.sock[2]); gl.uniform3f(U.uEye, outfit.eye[0], outfit.eye[1], outfit.eye[2]); // نیم‌رخ کمی تیره‌تر = حسِ حجم
+        gl.activeTexture(gl.TEXTURE0);
+        if (showBack) { gl.uniform1f(U.uFace, 0); gl.bindTexture(gl.TEXTURE_2D, texBack); drawMesh(BODY); }
+        else { gl.uniform1f(U.uFace, 1); gl.bindTexture(gl.TEXTURE_2D, texBase); drawMesh(BODY);
+          gl.uniform1f(U.uFace, 0); gl.bindTexture(gl.TEXTURE_2D, texArms); drawMesh(ARM_L); drawMesh(ARM_R); }
+      } else {
+        if (!ctx2) ctx2 = cv.getContext('2d'); if (!ctx2) return;
+        var sc = cv.width / MW; ctx2.setTransform(1, 0, 0, 1, 0, 0); ctx2.clearRect(0, 0, cv.width, cv.height);
+        ctx2.setTransform(sc, 0, 0, sc, 0, 0);
+        ctx2.translate(OX + IMG_W / 2, OY + IMG_H + P.hop); ctx2.rotate(P.lean + P.bx * 0.4); ctx2.scale(1, 1 - breath * 0.004);
+        ctx2.scale(flip * Math.cos(turnA), 1); if (showBack) ctx2.drawImage(imgBack, -IMG_W / 2, -IMG_H); else { ctx2.drawImage(imgBase, -IMG_W / 2, -IMG_H); ctx2.drawImage(imgArms, -IMG_W / 2, -IMG_H); }
+      }
+    }
+
+    /* ---------- افکتها (لایهٔ ۲بعدیِ رو) ---------- */
+    var fx = [];
+    function headAnchor(dx, dy) { return deform(236 + dx, 150 + dy, -1); }
+    function addFx(t, x, y, o) {
+      o = o || {}; if (fx.length > 60) fx.shift();
+      fx.push({ t: t, x: x, y: y, vx: o.vx || 0, vy: o.vy || 0, life: 0, max: o.max || 1.4, s: o.s || 1, r: o.r || 0, vr: o.vr || 0, c: o.c || null, g: o.g || 0 });
+    }
+    function addFxH(t, dx, dy, o) { var p = headAnchor(dx, dy); addFx(t, p[0], p[1], o); }
+    function ell(c, x, y, rx, ry) { c.beginPath(); c.ellipse(x, y, Math.max(0.1, rx), Math.max(0.1, ry), 0, 0, Math.PI * 2); }
+    function heart(c, x, y, s) { c.beginPath(); c.moveTo(x, y + 3 * s); c.bezierCurveTo(x - 7 * s, y - 2 * s, x - 4 * s, y - 8 * s, x, y - 4 * s); c.bezierCurveTo(x + 4 * s, y - 8 * s, x + 7 * s, y - 2 * s, x, y + 3 * s); c.closePath(); }
+    function star4(c, x, y, r) { c.beginPath(); c.moveTo(x, y - r); c.quadraticCurveTo(x, y, x + r, y); c.quadraticCurveTo(x, y, x, y + r); c.quadraticCurveTo(x, y, x - r, y); c.quadraticCurveTo(x, y, x, y - r); c.closePath(); }
+    function note(c, x, y, s) { ell(c, x, y, 3.4 * s, 2.6 * s); c.fill(); c.fillRect(x + 2.4 * s, y - 13 * s, 1.5 * s, 13 * s); c.beginPath(); c.moveTo(x + 3.9 * s, y - 13 * s); c.quadraticCurveTo(x + 9 * s, y - 10 * s, x + 7 * s, y - 5 * s); c.lineWidth = 1.6 * s; c.stroke(); }
+    function renderFx(dt) {
+      var c = fx2, sc = fxc.width / MW;
+      // سایهٔ زمین: با پرش کوچک و کم‌رنگ می‌شود تا بدن وزن داشته باشد
+      c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, fxc.width, fxc.height); c.setTransform(sc, 0, 0, sc, 0, 0);
+      var shS = clamp(1 + P.hop / 280, 0.5, 1); c.save(); c.globalAlpha = 0.20 * shS; c.fillStyle = '#101018';
+      ell(c, MW / 2 + P.shift, OY + IMG_H + 9, 128 * shS * (0.35 + 0.65 * Math.abs(Math.cos(turnA))), 13 * shS); c.fill(); c.restore();
+      drawAccessory(c);
+      if (bookOn) drawBook(c);
+      if (S === 'eat') drawSnack(c);
+      if (bfOn) drawButterfly(c);
+      if (spiral) {
+        var es = [EYE_L, EYE_R];
+        for (var e = 0; e < 2; e++) {
+          var p = deform(es[e][0], es[e][1], -1); c.strokeStyle = '#3a2a35'; c.lineWidth = 2.6; c.beginPath();
+          for (var a = 0; a < 15; a += 0.25) { var rr = a * 1.05, xx = p[0] + Math.cos(a + tm * 7 * (e ? 1 : -1)) * rr, yy = p[1] + Math.sin(a + tm * 7 * (e ? 1 : -1)) * rr * 0.85; if (a === 0) c.moveTo(xx, yy); else c.lineTo(xx, yy); }
+          c.stroke();
+        }
+      }
+      for (var i = fx.length - 1; i >= 0; i--) {
+        var f = fx[i]; f.life += dt; if (f.life > f.max) { fx.splice(i, 1); continue; }
+        f.vy += f.g * dt; f.x += f.vx * dt; f.y += f.vy * dt; f.r += f.vr * dt;
+        var k = f.life / f.max, al = k < 0.15 ? k / 0.15 : (k > 0.7 ? (1 - k) / 0.3 : 1);
+        c.save(); c.globalAlpha = Math.max(0, al); c.translate(f.x, f.y); c.rotate(f.r); var S = f.s * 2;
+        if (f.t === 'heart') { c.fillStyle = f.c || '#ff6f91'; heart(c, 0, 0, 1.3 * S); c.fill(); c.strokeStyle = '#fff'; c.lineWidth = 1.2; c.stroke(); }
+        else if (f.t === 'note') { c.fillStyle = f.c || '#7aa7ff'; c.strokeStyle = f.c || '#7aa7ff'; note(c, 0, 0, S); }
+        else if (f.t === 'z') { c.fillStyle = '#9fb7ff'; c.strokeStyle = '#fff'; c.lineWidth = 4; c.font = 'bold ' + (13 * S) + 'px sans-serif'; c.strokeText('Z', 0, 0); c.fillText('Z', 0, 0); }
+        else if (f.t === 'q') { c.fillStyle = '#ffcc4d'; c.strokeStyle = '#6b4c00'; c.lineWidth = 3; c.font = 'bold ' + (18 * S) + 'px sans-serif'; c.strokeText(f.c || '?', 0, 0); c.fillText(f.c || '?', 0, 0); }
+        else if (f.t === 'spark') { c.fillStyle = f.c || '#fff59a'; star4(c, 0, 0, 5 * S); c.fill(); }
+        else if (f.t === 'drop') { c.fillStyle = f.c || '#8fd0ff'; c.beginPath(); c.moveTo(0, -6 * S); c.quadraticCurveTo(5 * S, 2 * S, 0, 4 * S); c.quadraticCurveTo(-5 * S, 2 * S, 0, -6 * S); c.fill(); c.strokeStyle = 'rgba(40,110,180,.7)'; c.lineWidth = 1; c.stroke(); }
+        else if (f.t === 'anger') { var pu = 1 + Math.sin(tm * 14) * 0.12; c.scale(pu * 2, pu * 2); c.strokeStyle = '#ff3d4e'; c.lineWidth = 3; c.lineCap = 'round'; c.beginPath(); c.moveTo(-7, -2); c.quadraticCurveTo(-2, -2, -2, -7); c.moveTo(2, -7); c.quadraticCurveTo(2, -2, 7, -2); c.moveTo(7, 2); c.quadraticCurveTo(2, 2, 2, 7); c.moveTo(-2, 7); c.quadraticCurveTo(-2, 2, -7, 2); c.stroke(); }
+        else if (f.t === 'puff') { c.fillStyle = 'rgba(255,255,255,.9)'; ell(c, 0, 0, 6 * S * (0.6 + k), 5 * S * (0.6 + k)); c.fill(); }
+        else if (f.t === 'conf') { c.fillStyle = f.c; c.fillRect(-6, -3, 12, 6); }
+        else if (f.t === 'flake') { c.fillStyle = 'rgba(255,255,255,.95)'; c.beginPath(); c.arc(0, 0, 3.2 * S, 0, 7); c.fill(); }
+        else if (f.t === 'petal') { c.fillStyle = 'rgba(255,183,213,.9)'; c.beginPath(); c.ellipse(0, 0, 6 * S, 3.6 * S, 0.6, 0, 7); c.fill(); }
+        else if (f.t === 'starO') { var an = tm * 4 + f.s * 2.1, hp = headAnchor(0, -120); c.restore(); c.save(); c.globalAlpha = al; c.fillStyle = '#ffe066'; star4(c, hp[0] + Math.cos(an) * 90, hp[1] + Math.sin(an) * 20, 11); c.fill(); }
+        c.restore();
+      }
+    }
+
+    /* ---------- اسکرول / صفحه ---------- */
+    var scroller = opts.scroller && opts.scroller !== window ? opts.scroller : null;
+    function info() {
+      var m, y;
+      if (scroller) { m = scroller.scrollHeight - scroller.clientHeight; y = scroller.scrollTop; }
+      else { m = document.documentElement.scrollHeight - window.innerHeight; y = window.pageYOffset || document.documentElement.scrollTop || 0; }
+      if (m < 0) m = 0;
+      return { m: m, y: y, pct: clamp(y / Math.max(1, m), 0, 1), atEnd: m > 320 && (m - y) < 6 };
+    }
+    function pageInfo() { try { if (typeof opts.page === 'function') { var r = opts.page(); if (r && r[1] > 0) return r; } } catch (e) {} return null; }
+    var lastY = null, lastScrollT = 0, scrollV = 0, lastInput = now(), pillT = 0;
+    function onScroll() {
+      var inf = info(), t = now();
+      if (lastY !== null) {
+        var dy = inf.y - lastY, dtt = Math.max(16, t - lastScrollT);
+        scrollV = scrollV * 0.6 + (Math.abs(dy) / dtt) * 0.4;
+        if (!reduced) shoveAll(clamp(dy * 0.05, -8, 8) * (Math.random() < 0.5 ? -1 : 1), clamp(-dy * 0.08, -10, 10));
+      }
+      if (inf.pct < lastPct - 0.06 && t > backCool && !away && !hideTill && state !== 'sleep') { backCool = t + 45000; setReact('look', 3400, 'reread', 3000); }
+      lastPct = inf.pct;
+      lastY = inf.y; lastScrollT = t; lastInput = t; pillT = t;
+      if (react && IDLE_ACTS[react] && reactTill - t > 300) reactTill = t + 300;
+      updatePill(inf);
+      if (state === 'sleep') wake();
+    }
+    function updatePill(inf) {
+      inf = inf || info();
+      var h = '<span>' + fa(Math.round(inf.pct * 100)) + '٪</span>';
+      var pg = pageInfo();
+      if (pg) { var pct = pg[0] / pg[1], mile = pct >= 0.99 ? 4 : pct >= 0.75 ? 3 : pct >= 0.5 ? 2 : pct >= 0.25 ? 1 : 0;
+        if (mile > lastMile && lastMile >= 0 && curS !== 'sleep') { say(L('mile')[mile - 1], 3600); if (mile === 4) confetti(22); }
+        if (pct < 0.1) lastMile = 0; else lastMile = Math.max(lastMile, mile); } if (pg) h += ' · <span>' + fa(pg[0]) + ' از ' + fa(pg[1]) + '</span>';
+      pill.innerHTML = h;
+    }
+
+    /* ---------- گفتار و صدا ---------- */
+    var sayTill = 0;
+    function say(txt, ms) { if (!txt) return; sayEl.textContent = txt; sayEl.classList.add('show'); sayTill = now() + (ms || 3200); talkTill = now() + Math.min(1600, 220 + txt.length * 70); }
+    function sayK(key, ms, prob) { if (prob != null && Math.random() > prob) return; say(pick(L(key)), ms); }
+    var talkTill = 0, AC = null;
+    function meow(pitch, len) {
+      if (!soundOn) return;
+      try {
+        AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+        var t = AC.currentTime, o = AC.createOscillator(), f = AC.createBiquadFilter(), g = AC.createGain();
+        pitch = pitch || 1; len = len || 0.42;
+        o.type = 'sawtooth'; o.frequency.setValueAtTime(480 * pitch, t); o.frequency.linearRampToValueAtTime(820 * pitch, t + len * 0.3); o.frequency.linearRampToValueAtTime(560 * pitch, t + len);
+        f.type = 'bandpass'; f.Q.value = 2.5; f.frequency.setValueAtTime(1100, t); f.frequency.linearRampToValueAtTime(1900, t + len * 0.3); f.frequency.linearRampToValueAtTime(900, t + len);
+        g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.16, t + 0.04); g.gain.linearRampToValueAtTime(0.1, t + len * 0.7); g.gain.linearRampToValueAtTime(0, t + len);
+        o.connect(f); f.connect(g); g.connect(AC.destination); o.start(t); o.stop(t + len + 0.05);
+      } catch (e) {}
+    }
+
+    /* ---------- ماشینِ حالت ---------- */
+    var state = 'idle', react = '', reactTill = 0, forced = '', forcedTill = 0, curS = 'idle';
+    var away = 0, peekTill = 0, hideTill = 0, hideSide = 1;
+    var pats = [], taps = [], angerN = 0, nextIdleAct = now() + rnd(6000, 10000), nextReadAct = now() + rnd(16000, 26000), nextChat = now() + rnd(40000, 60000);
+    var nextBlink = now() + 2000, blinkT = -9999, nextGlance = now() + 5000, glanceTill = 0, nextTwitch = now() + 4000;
+    var ptr = { x: -1, y: -1, t: 0 }, stareT = 0, lastPg = -1, mile = 0, endT = 0, sadSaid = false, stressSaid = false;
+    var pawSide = 1, held = false, flying = false, vel = { x: 0, y: 0 }, impactV = 0;
+    var yarnOn = false, yarn = { x: 200, y: 200, vx: 0, vy: 0, rot: 0, drag: false, held: false, lx: 0, ly: 0, lt: 0 }, yarnDir = 1, yarnSwipeT = 0, yarnCatchT = 0, yarnHoldTill = 0, yarnCatchCool = 0, yarnCatches = 0, yarnMaxCatch = 3;
+    var sessionT0 = now(), nextBreak = now() + 20 * 60000, backCool = 0, lastPct = 0;
+    var bookOn = false, bookPageT = 0, bookSayT = 0;
+    var snackKind = '🐟', snackI = 0, bfOn = false, bfTill = 0, bfSeed = 0, lastMile = 0, ambT = 0;
+    var IDLE_ACTS = { sing: 1, dance: 1, look: 1, wave: 1, yawn: 1, sway: 1, nod: 1, stretch: 1, box: 1, scratch: 1, nekopaw: 1, love: 1, walk: 1, jump: 1, spin: 1 };
+
+    function setReact(r, ms, sayKey, sayMs) { if (react !== r) reactT0 = now(); react = r; reactTill = now() + ms; if (sayKey) sayK(sayKey, sayMs || Math.min(ms + 600, 4200)); }
+    function wake() { state = 'idle'; lastInput = now(); setReact('surprise', 1400, 'wake'); }
+
+    function imgPt(cx, cy) { // نقطهٔ صفحه → پیکسلِ تصویر (تقریبی، بدونِ دفورم)
+      var r = rect(), qx = (cx - r.left) / r.width * MW - OX; if (flip < 0) qx = IMG_W - qx; return [qx, (cy - r.top) / r.height * MH - OY - P.hop];
+    }
+    function hitRegion(cx, cy) {
+      var q = imgPt(cx, cy), x = q[0], y = q[1];
+      if (x > 340 && y > 630 && y < 720) return 'tail';
+      if (y < 92 && (Math.abs(x - 146) < 34 || Math.abs(x - 309) < 34)) return 'ear';
+      var b1 = ((x - 192) * (x - 192)) / (28 * 28) + ((y - 186) * (y - 186)) / (18 * 18), b2 = ((x - 282) * (x - 282)) / (28 * 28) + ((y - 183) * (y - 183)) / (18 * 18);
+      if (b1 < 1 || b2 < 1) return 'cheek';
+      if (y < 140 && Math.abs(x - 236) < 120) return 'head';
+      if (y < 236 && Math.abs(x - 236) < 70) return 'face';
+      if ((Math.abs(x - 45) < 45 || Math.abs(x - 428) < 45) && y > 545 && y < 640) return 'paw';
+      if (y > 300 && y < 610 && Math.abs(x - 238) < 110) return 'belly';
+      if (y > 650) return 'legs';
+      return 'body';
+    }
+    var pd0x = 0, pd0y = 0;
+    function doTap(reg) {
+      var t = now();
+      if (state === 'sleep') { wake(); return; }
+      if (away) return;
+      if (hideTill || peekTill) { comeBack('found'); return; }
+      if (taps.length >= 6 || (react === 'angry' && taps.length >= 3)) { getAngry(); return; }
+      if (taps.length === 4) { setReact('annoy', 1800, 'annoy'); return; }
+      if (react === 'angry' && reactTill > t) { reactTill = t + 3000; if (Math.random() < 0.4) sayK('angry', 1800); return; }
+      if (react === 'annoy' && reactTill > t) { reactTill = t + 1800; return; }
+      if (reg === 'head') { patOnce(); return; }
+      if (reg === 'cheek' || reg === 'face') { setReact('poke', 1500, 'poke', 1800); meow(1.3, 0.25); return; }
+      if (reg === 'ear') { setReact('ear', 1400, 'ear', 1600); spEarL.v += 0.5; spEarR.v += 0.5; return; }
+      if (reg === 'belly') { setReact('tickle', 2000, 'tickle'); for (var i = 0; i < 4; i++) addFx('q', rnd(140, 420), rnd(300, 500), { vy: -60, max: 1, s: 0.7, c: 'ها' }); return; }
+      if (reg === 'tail') { setReact('hiss', 1800, 'tail'); spEarL.v -= 0.5; spEarR.v -= 0.5; spTail.v += 0.12; addFxH('anger', 95, -95, { max: 1.6 }); tailFluff(); return; }
+      if (reg === 'paw') { pawSide = imgPt(pd0x, pd0y)[0] < 236 ? -1 : 1; setReact('highfive', 1600, 'paw', 1800); spHairL.v += 3; spHairR.v -= 3; for (var j = 0; j < 4; j++) addFx('spark', rnd(60, 500), rnd(560, 660), { vy: -40, max: 0.9 }); return; }
+      setReact('curious', 1500, 'body', 1600); addFxH('q', 100, -80, { vy: -20, max: 1.2 });
+    }
+    function tailFluff() { for (var i = 0; i < 5; i++) addFx('puff', 470, 690, { vx: rnd(-30, 30), vy: rnd(-40, 10), max: 0.6 }); }
+    function patOnce() {
+      var t = now();
+      pats.push(t); pats = pats.filter(function (x) { return t - x < 9000; });
+      aff = Math.min(999, aff + 1); LSset('nk2dAff', aff); checkAffLevel();
+      addFxH('heart', rnd(-80, 80), -110, { vy: -60, vx: rnd(-20, 20), max: 1.5, s: rnd(0.9, 1.3) });
+      spEarL.v -= 0.3; spEarR.v -= 0.3;
+      if (pats.length >= 12) { pats = []; goHide(); return; }
+      if (react !== 'pat') { sayK('pat', 2200, 0.55); meow(1.15); }
+      setReact('pat', 2200);
+    }
+    function getAngry() {
+      taps = []; angerN++;
+      aff = Math.max(-99, aff - 2); LSset('nk2dAff', aff);
+      setReact('angry', 3800, 'angry'); addFxH('anger', 90, -100, { max: 3.6 });
+      for (var i = 0; i < 3; i++) addFxH('puff', rnd(-70, 70), -150, { vy: -40, max: 1.2, s: 1.3 });
+      if (angerN >= 2 && Math.random() < 0.55) { angerN = 0; setTimeout(goAway, 2200); }
+    }
+    var savedPos = null;
+    function remember() { var r = rect(); savedPos = { x: r.left, y: r.top }; }
+    function glideTo(x, y) {
+      root.classList.add('glide');
+      root.style.left = x + 'px'; root.style.top = y + 'px'; root.style.right = 'auto'; root.style.bottom = 'auto';
+      setTimeout(function () { root.classList.remove('glide'); }, 850);
+    }
+    function goHide() {
+      remember(); var r = rect();
+      hideSide = (r.left + r.width / 2) >= window.innerWidth / 2 ? 1 : -1;
+      var y = clamp(r.top, 80, window.innerHeight - cssH - 40);
+      glideTo(hideSide > 0 ? window.innerWidth - cssW * 0.45 : -cssW * 0.55, y);
+      hideTill = now() + rnd(12000, 18000); state = 'hide';
+      sayK('shyhide', 2600);
+    }
+    function goAway() {
+      if (away || hideTill) return;
+      remember(); var r = rect();
+      hideSide = (r.left + r.width / 2) >= window.innerWidth / 2 ? 1 : -1;
+      sayK('leave', 2000);
+      glideTo(hideSide > 0 ? window.innerWidth + 20 : -cssW - 20, r.top);
+      setTimeout(function () { root.classList.add('away'); }, 700);
+      away = now() + rnd(22000, 36000);
+    }
+    function startPeek() {
+      away = 0; root.classList.remove('away');
+      var y = savedPos ? savedPos.y : 120;
+      glideTo(hideSide > 0 ? window.innerWidth - cssW * 0.4 : -cssW * 0.6, y);
+      peekTill = now() + 9000; state = 'peek'; sayK('peek', 2600);
+    }
+    function comeBack(key) {
+      hideTill = 0; peekTill = 0; away = 0; root.classList.remove('away');
+      var p = savedPos || { x: window.innerWidth - cssW - 6, y: 60 };
+      glideTo(clamp(p.x, 0, window.innerWidth - cssW), clamp(p.y, 30, window.innerHeight - cssH - 20));
+      state = 'idle'; lastInput = now();
+      setReact('happy', 2200, key || 'back');
+      if (key === 'found') for (var i = 0; i < 5; i++) addFx('spark', rnd(80, 480), rnd(60, 300), { max: 1, vy: -20 });
+    }
+    var OUTFITS = [
+      { name: 'سفید کلاسیک', tint: [1, 1, 1], acc: 'none', hair: [1, 1, 1], sock: [1, 1, 1], eye: [1, 1, 1], aura: 'rgba(180,200,255,.45)' },
+      { name: 'صورتی و پاپیون', tint: [1, 0.78, 0.86], acc: 'bow', hair: [1.28, 0.7, 0.94], sock: [1, 0.72, 0.88], eye: [1.3, 0.55, 0.9], aura: 'rgba(255,130,180,.55)' },
+      { name: 'آبی و کلاه', tint: [0.72, 0.84, 1], acc: 'cap', hair: [0.62, 0.85, 1.3], sock: [0.7, 0.85, 1.15], eye: [0.7, 0.9, 1.3], aura: 'rgba(110,170,255,.55)' },
+      { name: 'یاسی و گل', tint: [0.86, 0.78, 1], acc: 'flower', hair: [1.08, 0.72, 1.32], sock: [0.88, 0.76, 1.1], eye: [1.15, 0.6, 1.3], aura: 'rgba(190,140,255,.55)' },
+      { name: 'نعنایی و هدفون', tint: [0.74, 0.97, 0.86], acc: 'phones', hair: [0.66, 1.22, 0.94], sock: [0.72, 1.05, 0.88], eye: [0.55, 1.25, 0.85], aura: 'rgba(110,255,190,.5)' },
+      { name: 'زرد و عینک آفتابی', tint: [1, 0.92, 0.66], acc: 'shades', hair: [1.34, 1.06, 0.52], sock: [1.1, 0.95, 0.62], eye: [1.25, 0.95, 0.45], aura: 'rgba(255,215,110,.55)' },
+      { name: 'کرم و شال', tint: [1, 0.88, 0.76], acc: 'scarf', hair: [1.18, 0.78, 0.5], sock: [1.05, 0.8, 0.68], eye: [1.2, 0.75, 0.5], aura: 'rgba(255,170,120,.5)' },
+      { name: 'بنفش و کلاه جادوگر', tint: [0.8, 0.7, 0.98], acc: 'witch', hair: [0.72, 0.56, 1.24], sock: [0.68, 0.58, 0.95], eye: [0.85, 0.5, 1.3], aura: 'rgba(160,110,255,.6)' },
+      { name: 'آسمانی و بره', tint: [0.78, 0.9, 1], acc: 'beret', hair: [0.74, 0.92, 1.22], sock: [0.8, 0.92, 1.1], eye: [0.65, 0.85, 1.3], aura: 'rgba(140,200,255,.55)' },
+      { name: 'قرمز و عینک', tint: [1.05, 0.52, 0.52], acc: 'glasses', hair: [1.38, 0.42, 0.42], sock: [1.1, 0.55, 0.55], eye: [1.35, 0.45, 0.45], aura: 'rgba(255,90,90,.55)' },
+      { name: 'هلویی و تاج', tint: [1, 0.84, 0.72], acc: 'crown', hair: [1.3, 0.84, 0.66], sock: [1.08, 0.82, 0.72], eye: [1.3, 0.7, 0.6], aura: 'rgba(255,180,130,.55)' },
+      { name: 'پیژامهٔ شب', tint: [0.72, 0.76, 1.05], acc: 'nightcap', hair: [0.8, 0.85, 1.15], sock: [0.78, 0.82, 1.05], eye: [0.8, 0.85, 1.2], aura: 'rgba(140,160,255,.5)' }
+    ];
+    var outfitI = LSget('nk2dOutfit', 0) | 0; if (!(outfitI >= 0 && outfitI < OUTFITS.length)) outfitI = 0;
+    var outfit = OUTFITS[outfitI];
+    cv.style.filter = 'drop-shadow(0 4px 14px ' + outfit.aura + ')';
+    var nextOutfit = Math.max(now() + 30000, (LSget('nk2dOutfitT', 0) | 0) + 4 * 60000);
+    function setOutfit(i, announce) {
+      outfitI = i; outfit = OUTFITS[i]; cv.style.filter = 'drop-shadow(0 4px 14px ' + outfit.aura + ')';
+      LSset('nk2dOutfit', i); LSset('nk2dOutfitT', now());
+      nextOutfit = now() + 4 * 60000;
+      if (announce) { say(pick(L('outfit')) + ' (' + outfit.name + ')', 3200); setReact('happy', 2000); for (var k = 0; k < 6; k++) addFx('spark', rnd(150, 480), rnd(60, 420), { max: 1, s: 0.9 }); }
+    }
+    function changeOutfit() {
+      var hr = new Date().getHours(), night = hr >= 23 || hr < 6, pj = OUTFITS.length - 1;
+      if (night) { if (outfitI !== pj) { setOutfit(pj, true); say('شبه، پیژامه‌م رو پوشیدم… 🌙', 3200); } else nextOutfit = now() + 4 * 60000; return; }
+      var n; do { n = Math.floor(Math.random() * pj); } while (n === outfitI); setOutfit(n, true);
+    }
+    function drawAccessory(c) {
+      var acc = outfit.acc; if (acc === 'none') return;
+      if (showBack && (acc === 'shades' || acc === 'glasses' || acc === 'bow' || acc === 'flower')) return;
+      var hp = headAnchor(0, -108), np = headAnchor(0, 92);
+      c.save(); c.translate(hp[0], hp[1]); c.scale(flip * Math.max(0.25, Math.abs(Math.cos(turnA))), 1); c.rotate(P.az);
+      c.lineJoin = 'round';
+      if (acc === 'bow') {
+        c.translate(74, 16); c.fillStyle = '#ff5f92'; c.strokeStyle = 'rgba(120,20,60,.55)'; c.lineWidth = 3;
+        [-1, 1].forEach(function (s) { c.beginPath(); c.moveTo(0, 0); c.quadraticCurveTo(s * 34, -24, s * 42, 2); c.quadraticCurveTo(s * 34, 26, 0, 6); c.closePath(); c.fill(); c.stroke(); });
+        c.beginPath(); c.arc(0, 2, 11, 0, 7); c.fillStyle = '#ff87ab'; c.fill(); c.stroke();
+      } else if (acc === 'cap') {
+        c.fillStyle = '#4a90e2'; c.strokeStyle = 'rgba(20,50,100,.5)'; c.lineWidth = 3;
+        c.beginPath(); c.arc(0, 18, 76, Math.PI, 0); c.quadraticCurveTo(0, -34, -76, 18); c.fill(); c.stroke();
+        c.beginPath(); c.ellipse(58, 22, 52, 13, 0.12, 0, 7); c.fillStyle = '#3570b8'; c.fill(); c.stroke();
+        c.beginPath(); c.arc(0, -52, 10, 0, 7); c.fillStyle = '#ffd35a'; c.fill();
+      } else if (acc === 'beret') {
+        c.rotate(-0.14); c.fillStyle = '#e2546e'; c.strokeStyle = 'rgba(110,25,45,.5)'; c.lineWidth = 3;
+        c.beginPath(); c.ellipse(-6, -8, 84, 34, 0, 0, 7); c.fill(); c.stroke();
+        c.fillRect(-10, -48, 9, 16);
+      } else if (acc === 'witch') {
+        c.fillStyle = '#4b3566'; c.strokeStyle = 'rgba(20,10,40,.6)'; c.lineWidth = 3;
+        c.beginPath(); c.ellipse(0, 20, 104, 20, 0, 0, 7); c.fill(); c.stroke();
+        c.beginPath(); c.moveTo(-58, 16); c.quadraticCurveTo(-30, -78, 26, -128); c.quadraticCurveTo(30, -70, 58, 16); c.closePath(); c.fill(); c.stroke();
+        c.fillStyle = '#ffd35a'; c.fillRect(-52, -6, 104, 15);
+      } else if (acc === 'crown') {
+        c.translate(0, -18); c.fillStyle = '#ffd35a'; c.strokeStyle = 'rgba(150,100,10,.6)'; c.lineWidth = 3;
+        c.beginPath(); c.moveTo(-52, 22); c.lineTo(-58, -30); c.lineTo(-26, -4); c.lineTo(0, -44); c.lineTo(26, -4); c.lineTo(58, -30); c.lineTo(52, 22); c.closePath(); c.fill(); c.stroke();
+        c.fillStyle = '#ff5f92'; c.beginPath(); c.arc(0, 8, 9, 0, 7); c.fill();
+      } else if (acc === 'flower') {
+        c.translate(-78, 8); c.fillStyle = '#ff9ec4'; c.strokeStyle = 'rgba(150,50,90,.5)'; c.lineWidth = 2.5;
+        for (var i = 0; i < 5; i++) { var a = i / 5 * Math.PI * 2; c.beginPath(); c.ellipse(Math.cos(a) * 17, Math.sin(a) * 17, 15, 11, a, 0, 7); c.fill(); c.stroke(); }
+        c.beginPath(); c.arc(0, 0, 10, 0, 7); c.fillStyle = '#ffd35a'; c.fill();
+      } else if (acc === 'phones') {
+        c.strokeStyle = '#3a3f52'; c.lineWidth = 13; c.beginPath(); c.arc(0, 34, 92, Math.PI * 1.08, Math.PI * 1.92); c.stroke();
+        [-1, 1].forEach(function (s) { c.fillStyle = '#ff7aa2'; c.strokeStyle = 'rgba(120,30,60,.5)'; c.lineWidth = 3; c.beginPath(); c.ellipse(s * 92, 52, 24, 34, 0, 0, 7); c.fill(); c.stroke(); c.fillStyle = '#ffd3e2'; c.beginPath(); c.ellipse(s * 92, 52, 11, 20, 0, 0, 7); c.fill(); });
+      } else if (acc === 'nightcap') {
+        c.rotate(-0.18); c.fillStyle = '#5a6fd6'; c.strokeStyle = 'rgba(30,40,110,.55)'; c.lineWidth = 3;
+        c.beginPath(); c.moveTo(-78, 22); c.quadraticCurveTo(-60, -58, 10, -72); c.quadraticCurveTo(84, -84, 96, -30); c.quadraticCurveTo(60, -44, 66, 22); c.closePath(); c.fill(); c.stroke();
+        c.fillStyle = '#eef2ff'; c.beginPath(); c.ellipse(-6, 24, 82, 15, 0, 0, 7); c.fill(); c.stroke();
+        c.beginPath(); c.arc(96, -28, 17, 0, 7); c.fill();
+        c.fillStyle = '#ffd35a'; star4(c, -28, -34, 13); c.fill(); star4(c, 26, -50, 10); c.fill();
+      } else if (acc === 'glasses') {
+        c.translate(0, 118); c.strokeStyle = '#40222a'; c.lineWidth = 6;
+        [-1, 1].forEach(function (s) { c.beginPath(); c.arc(s * 40, 0, 34, 0, 7); c.fillStyle = 'rgba(200,230,255,.20)'; c.fill(); c.stroke(); });
+        c.beginPath(); c.moveTo(-7, -8); c.quadraticCurveTo(0, -16, 7, -8); c.stroke();
+        c.beginPath(); c.moveTo(-74, -10); c.lineTo(-96, -22); c.moveTo(74, -10); c.lineTo(96, -22); c.stroke();
+        c.strokeStyle = 'rgba(255,255,255,.75)'; c.lineWidth = 5;
+        [-1, 1].forEach(function (s) { c.beginPath(); c.moveTo(s * 56, 14); c.lineTo(s * 34, -16); c.stroke(); });
+      } else if (acc === 'shades') {
+        c.translate(0, 118); c.fillStyle = 'rgba(25,25,35,.92)'; c.strokeStyle = '#111'; c.lineWidth = 5;
+        [-1, 1].forEach(function (s) { c.beginPath(); c.ellipse(s * 40, 0, 36, 27, 0, 0, 7); c.fill(); });
+        c.beginPath(); c.moveTo(-8, -6); c.lineTo(8, -6); c.stroke();
+        c.strokeStyle = 'rgba(255,255,255,.65)'; c.lineWidth = 5;
+        [-1, 1].forEach(function (s) { c.beginPath(); c.moveTo(s * 58, 12); c.lineTo(s * 34, -14); c.stroke(); });
+      }
+      c.restore();
+      if (acc === 'scarf') {
+        c.save(); c.translate(np[0], np[1]); c.scale(flip, 1); c.rotate(P.az * 0.6);
+        c.fillStyle = '#e2546e'; c.strokeStyle = 'rgba(110,25,45,.5)'; c.lineWidth = 3;
+        c.beginPath(); c.ellipse(0, 0, 74, 24, 0, 0, 7); c.fill(); c.stroke();
+        c.beginPath(); c.moveTo(38, 12); c.quadraticCurveTo(66, 70, 52, 128); c.lineTo(16, 122); c.quadraticCurveTo(22, 64, 8, 18); c.closePath(); c.fill(); c.stroke();
+        c.strokeStyle = '#ffd3dc'; c.lineWidth = 6; c.beginPath(); c.moveTo(20, 108); c.lineTo(54, 112); c.stroke();
+        c.restore();
+      }
+    }
+    function speakFa(txt) {
+      try {
+        if (!window.speechSynthesis) return;
+        var u = new SpeechSynthesisUtterance(txt.replace(/[🧶💗🐾♪~…]/g, ''));
+        u.lang = 'fa-IR'; u.rate = 0.95; u.pitch = 1.35;
+        var vs = speechSynthesis.getVoices().filter(function (v) { return v.lang && v.lang.indexOf('fa') === 0; });
+        if (vs.length) u.voice = vs[0];
+        speechSynthesis.cancel(); speechSynthesis.speak(u);
+      } catch (e) {}
+    }
+    var affLvl = Math.floor(Math.max(0, aff) / 50) + 1;
+    function checkAffLevel() {
+      var nl = Math.floor(Math.max(0, aff) / 50) + 1;
+      if (nl > affLvl) { affLvl = nl; say('سطح علاقه‌مون شد ' + fa(nl) + '! 💗', 4200); confetti(26); setReact('love', 3000); }
+    }
+    function feedSnack() {
+      var kinds = ['🐟', '🍰', '🥛', '🍓', '🍪'];
+      snackKind = kinds[snackI++ % kinds.length];
+      bookOn = false; try { speechSynthesis.cancel(); } catch (e) {}
+      setReact('eat', 3800); say(pick(L('snack')), 3000); meow(1.25, 0.35);
+      aff = Math.min(999, aff + 2); LSset('nk2dAff', aff); checkAffLevel();
+      for (var k = 0; k < 5; k++) addFxH('heart', rnd(-70, 70), rnd(-40, 30), { vy: -46, max: 1.5, s: 0.9 });
+    }
+    function drawSnack(c) {
+      var mp = headAnchor(0, 58), bite = 1 - clamp((reactTill - now()) / 3800, 0, 1);
+      var sc2 = 1 - bite * 0.55 + Math.sin(tm * 9) * 0.05;
+      c.save(); c.translate(mp[0], mp[1] + Math.sin(tm * 9) * 4); c.scale(flip * sc2, sc2);
+      c.font = '64px sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+      c.fillText(snackKind, 0, 0); c.restore();
+    }
+    function drawButterfly(c) {
+      var bx = MW / 2 + Math.sin(tm * 0.9 + bfSeed) * 190, by = 240 + Math.sin(tm * 2.3 + bfSeed) * 90 + Math.sin(tm * 0.53) * 60;
+      var flap = Math.abs(Math.sin(tm * 16)) * 0.9 + 0.15;
+      c.save(); c.translate(bx, by); c.rotate(Math.cos(tm * 0.9 + bfSeed) * 0.35);
+      [-1, 1].forEach(function (s) {
+        c.fillStyle = 'rgba(255,150,205,.92)'; c.strokeStyle = 'rgba(150,50,110,.6)'; c.lineWidth = 2;
+        c.beginPath(); c.ellipse(s * 17 * flap, -9, 19 * flap, 13, s * -0.5, 0, 7); c.fill(); c.stroke();
+        c.fillStyle = 'rgba(170,200,255,.92)';
+        c.beginPath(); c.ellipse(s * 14 * flap, 9, 15 * flap, 10, s * 0.5, 0, 7); c.fill(); c.stroke();
+      });
+      c.fillStyle = '#4a3550'; c.beginPath(); c.ellipse(0, 0, 4.5, 15, 0, 0, 7); c.fill();
+      c.restore();
+      return [bx, by];
+    }
+    function toggleBook() {
+      bookOn = !bookOn;
+      if (bookOn) { yarnOn = false; yarnEl.classList.remove('on'); bookPageT = now() + 4200; bookSayT = now() + 900; say('باشه، کتابم رو می‌خونم! 📖', 2600); }
+      else { try { speechSynthesis.cancel(); } catch (e) {} say('کتاب رو بستم~', 1800); }
+      kick();
+    }
+    function drawBook(c) {
+      // کتابِ باز از پشت: دو جلد با زاویه، صفحه‌ها رو به خودشه و دیده نمی‌شن
+      var bp = deform(236, 468, -1), flex = Math.sin(tm * 1.3) * 4;
+      c.save(); c.translate(bp[0], bp[1]); c.scale(flip * Math.max(0.3, Math.abs(Math.cos(turnA))), 1); c.rotate(P.az * 0.5 + Math.sin(tm * 1.1) * 0.02);
+      // بلوک صفحه‌ها که از بالای جلدها پیداست
+      c.fillStyle = '#fff3da'; c.strokeStyle = 'rgba(120,100,80,.55)'; c.lineWidth = 3;
+      c.beginPath(); c.moveTo(-112, -58 - flex); c.quadraticCurveTo(-56, -76 - flex, 0, -66); c.quadraticCurveTo(56, -76 + flex, 112, -58 + flex);
+      c.lineTo(112, -44 + flex); c.quadraticCurveTo(56, -62 + flex, 0, -52); c.quadraticCurveTo(-56, -62 - flex, -112, -44 - flex); c.closePath(); c.fill(); c.stroke();
+      // جلد چپ و راست با پرسپکتیوِ باز شدن
+      [-1, 1].forEach(function (s) {
+        var grd = c.createLinearGradient(s * 112, 0, 0, 0);
+        grd.addColorStop(0, '#a83244'); grd.addColorStop(1, '#d15568');
+        c.fillStyle = grd; c.strokeStyle = 'rgba(90,20,30,.65)'; c.lineWidth = 4;
+        c.beginPath();
+        c.moveTo(0, -64);
+        c.quadraticCurveTo(s * 58, -74 + s * flex, s * 114, -52 + s * flex);
+        c.lineTo(s * 114, 62 + s * flex);
+        c.quadraticCurveTo(s * 58, 74 + s * flex, 0, 70);
+        c.closePath(); c.fill(); c.stroke();
+        c.strokeStyle = 'rgba(255,220,170,.8)'; c.lineWidth = 2.5;
+        c.beginPath();
+        c.moveTo(s * 12, -52);
+        c.quadraticCurveTo(s * 58, -60 + s * flex, s * 100, -42 + s * flex);
+        c.lineTo(s * 100, 52 + s * flex);
+        c.quadraticCurveTo(s * 58, 62 + s * flex, s * 12, 58);
+        c.stroke();
+      });
+      // عطف وسط و سایهٔ تا
+      c.strokeStyle = 'rgba(80,15,25,.75)'; c.lineWidth = 5;
+      c.beginPath(); c.moveTo(0, -64); c.quadraticCurveTo(3, 0, 0, 70); c.stroke();
+      c.strokeStyle = 'rgba(255,255,255,.28)'; c.lineWidth = 3;
+      c.beginPath(); c.moveTo(7, -60); c.quadraticCurveTo(10, 0, 7, 66); c.stroke();
+      // نشان پنجه روی جلد راست
+      c.save(); c.translate(57, 8); c.scale(0.82, 0.92); c.fillStyle = 'rgba(255,227,180,.95)';
+      c.beginPath(); c.ellipse(0, 16, 25, 19, 0, 0, 7); c.fill();
+      [[-31, -11], [-11, -22], [11, -22], [31, -11]].forEach(function (q) { c.beginPath(); c.ellipse(q[0], q[1], 10, 13, q[0] * 0.012, 0, 7); c.fill(); });
+      c.restore();
+      // روبان نشانه از وسط کتاب آویزان
+      c.fillStyle = '#ffd35a'; c.beginPath(); c.moveTo(-7, 66); c.lineTo(9, 66); c.lineTo(7, 112); c.lineTo(1, 100); c.lineTo(-5, 112); c.closePath(); c.fill();
+      c.restore();
+    }
+    function toggleYarn() {
+      yarnOn = !yarnOn;
+      yarnEl.classList.toggle('on', yarnOn);
+      if (yarnOn) {
+        yarn.x = clamp(window.innerWidth / 2 - 23, 10, window.innerWidth - 56);
+        yarn.y = clamp(window.innerHeight - 190, 60, window.innerHeight - 120);
+        yarnCatches = 0; yarnMaxCatch = Math.random() < 0.5 ? 2 : 3; yarn.held = false;
+        yarn.vx = (Math.random() < 0.5 ? -1 : 1) * rnd(420, 680); yarn.vy = -rnd(420, 620);
+        sayK('yarn', 2600); meow(1.25);
+      } else say('باشه، کاموا رو جمع کردم~', 2000);
+      kick();
+    }
+    function yarnBallStep(dt) {
+      if (!yarnOn) return;
+      if (!yarn.drag && !yarn.held) {
+        yarn.vy += 950 * dt; yarn.x += yarn.vx * dt; yarn.y += yarn.vy * dt;
+        var floor = window.innerHeight - 96, ceil = 44;
+        if (yarn.y > floor) { yarn.y = floor; yarn.vy = -Math.abs(yarn.vy) * 0.62; yarn.vx *= 0.86; if (Math.abs(yarn.vy) < 60) yarn.vy = 0; }
+        if (yarn.y < ceil) { yarn.y = ceil; yarn.vy = Math.abs(yarn.vy) * 0.6; }
+        if (yarn.x < 4) { yarn.x = 4; yarn.vx = Math.abs(yarn.vx) * 0.75; }
+        if (yarn.x > window.innerWidth - 50) { yarn.x = window.innerWidth - 50; yarn.vx = -Math.abs(yarn.vx) * 0.75; }
+        yarn.vx *= Math.pow(0.35, dt);
+      }
+      yarn.rot += yarn.vx * dt * 2.2;
+      yarnEl.style.left = yarn.x + 'px'; yarnEl.style.top = yarn.y + 'px';
+      yarnEl.style.transform = 'rotate(' + yarn.rot + 'deg)';
+    }
+    function yarnChase(dt) {
+      var r = rect(), cx = r.left + r.width / 2, cy = r.top + r.height * 0.72, t = now();
+      if (yarn.held) { // توپ بین پنجه‌هاشه
+        yarn.x = cx + facing * r.width * 0.16 - 23;
+        yarn.y = r.top + r.height * 0.42 + Math.sin(t / 160) * 4 - 23;
+        yarn.vx = yarn.vy = 0;
+        if (t > yarnHoldTill) {
+          yarn.held = false;
+          if (yarnCatches >= yarnMaxCatch) { // دو سه بار گرفت، دیگه بسه: کاموا را جمع می‌کند
+            yarnOn = false; yarnEl.classList.remove('on');
+            say('بسه دیگه، خسته شدم! کاموا رو جمع کردم~ 🧶', 3200);
+            setReact('happy', 2200); meow(1.05, 0.4);
+          } else { // دور و رندوم پرتش می‌کند تا دوباره دنبالش کند
+            yarnCatchCool = t + 900;
+            yarn.vx = (Math.random() < 0.5 ? -1 : 1) * rnd(540, 800);
+            yarn.vy = -rnd(520, 720);
+            say('دوباره بندازش! 🧶', 1700);
+          }
+        }
+        return;
+      }
+      // مسیر توپ را پیش‌بینی می‌کند و می‌رود سر راهش
+      var bx = yarn.x + 23 + yarn.vx * 0.22, by = yarn.y + 23 + yarn.vy * 0.14;
+      var dx = bx - cx, dy = by - cy;
+      yarnDir = dx < 0 ? -1 : 1;
+      if (Math.abs(dx) > 22) facing = yarnDir;
+      var dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < 84 && t > yarnCatchCool && !yarn.drag) { // گرفت!
+        yarn.held = true; yarnCatches++; yarnHoldTill = t + rnd(1700, 2600);
+        aff = Math.min(999, aff + 1); LSset('nk2dAff', aff); checkAffLevel();
+        sayK('catch', 2000, 0.85); meow(1.35, 0.32); shoveAll(yarnDir * 8, -10);
+        for (var i = 0; i < 5; i++) addFx('heart', rnd(190, 440), rnd(240, 420), { vy: -55, max: 1.2, s: rnd(0.8, 1.15) });
+        return;
+      }
+      var sp = Math.min(400, 150 + dist * 1.25);
+      placeAt(r.left + dx / Math.max(1, dist) * sp * dt, r.top + dy / Math.max(1, dist) * sp * dt * 0.8);
+    }
+    yarnEl.addEventListener('pointerdown', function (e) {
+      yarn.drag = true; yarn.held = false; yarnCatches = 0; yarnMaxCatch = Math.random() < 0.5 ? 2 : 3; yarn.lx = e.clientX; yarn.ly = e.clientY; yarn.lt = now(); yarn.vx = yarn.vy = 0;
+      try { yarnEl.setPointerCapture(e.pointerId); } catch (er) {}
+      e.preventDefault(); e.stopPropagation();
+    });
+    yarnEl.addEventListener('pointermove', function (e) {
+      if (!yarn.drag) return;
+      var t = now(), dt2 = Math.max(8, t - yarn.lt);
+      yarn.vx = (e.clientX - yarn.lx) / dt2 * 1000; yarn.vy = (e.clientY - yarn.ly) / dt2 * 1000;
+      yarn.x = clamp(e.clientX - 23, 0, window.innerWidth - 46); yarn.y = clamp(e.clientY - 23, 30, window.innerHeight - 60);
+      yarn.lx = e.clientX; yarn.ly = e.clientY; yarn.lt = t; lastInput = t;
+    });
+    function yarnUp() { if (yarn.drag) { yarn.drag = false; yarn.vx = clamp(yarn.vx, -720, 720); yarn.vy = clamp(yarn.vy, -720, 720); } }
+    yarnEl.addEventListener('pointerup', yarnUp);
+    yarnEl.addEventListener('pointercancel', yarnUp);
+    function idleAct(name) {
+      lastInput = now();
+      if (name === 'sing') setReact('sing', 6500, 'sing');
+      else if (name === 'dance') setReact('dance', 6000, 'dance');
+      else if (name === 'look') { setReact('look', 4200, 'look', 2400); addFxH('q', 110, -90, { vy: -15, max: 1.8 }); }
+      else if (name === 'wave') setReact('wave', 2600);
+      else if (name === 'yawn') setReact('yawn', 2600, 'yawn');
+      else if (name === 'sway') setReact('sway', 5000, 'sway', 2400);
+      else if (name === 'nod') setReact('nod', 3000, 'read', 2600);
+      else if (name === 'stretch') setReact('stretch', 2600, 'stretch', 2400);
+      else if (name === 'box') setReact('box', 3200, 'box', 2400);
+      else if (name === 'scratch') setReact('scratch', 2800, 'scratch', 2400);
+      else if (name === 'nekopaw') setReact('nekopaw', 3600, 'nekopaw', 2600);
+      else if (name === 'love') setReact('love', 3200, 'love', 2600);
+      else if (name === 'jump') setReact('jump', 1650, 'jump', 1600);
+      else if (name === 'spin') setReact('spin', 2150, 'spin', 1800);
+      else if (name === 'walk') { var rr = rect(); walkDir = (rr.left + rr.width / 2) > window.innerWidth / 2 ? -1 : 1; facing = walkDir; setReact('walk', rnd(3500, 6000), 'walk', 2200); }
+    }
+    function wantedState() {
+      var t = now();
+      if (forced && t < forcedTill) return forced;
+      if (held) return 'held';
+      if (flying) return 'fly';
+      if (away) return 'away';
+      if (hideTill) return 'hide';
+      if (peekTill) return 'peek';
+      if (react && t < reactTill) return react;
+      react = '';
+      if (yarnOn && !root.classList.contains('off')) return 'yarn';
+      if (bookOn && !root.classList.contains('off')) return 'book';
+      if (state === 'sleep') return 'sleep';
+      var inf = info();
+      if (inf.atEnd) { if (!endT) endT = t; if (t - endT > 2200) return 'sad'; } else { endT = 0; sadSaid = false; }
+      if (scrollV > 0.9 && t - lastScrollT < 600) return 'excited';
+      if (t - lastInput > 75000) return 'sleepy';
+      if (inf.m > 600 && inf.pct >= 0.9 && !inf.atEnd) return 'stress';
+      return 'idle';
+    }
+    function confetti() {
+      var cols = ['#ff7aa2', '#ffd35a', '#7ad3ff', '#9cff8a', '#c79bff'];
+      for (var i = 0; i < 16; i++) addFx('conf', rnd(120, 440), 80, { vx: rnd(-110, 110), vy: rnd(-200, -60), g: 360, vr: rnd(-6, 6), max: 1.6, c: pick(cols) });
+    }
+    function behave(dt) {
+      var t = now(), S = wantedState();
+      if (S === 'sleepy') { state = 'sleep'; setReact('yawn', 2600, 'yawn'); S = 'yawn'; }
+      if (away && t > away) startPeek();
+      if (peekTill && t > peekTill) comeBack('back');
+      if (hideTill && t > hideTill) comeBack('back');
+      if (sayTill && t > sayTill) { sayEl.classList.remove('show'); sayTill = 0; }
+      if (pillT && t - pillT > 4500) pill.classList.add('dim'); else pill.classList.remove('dim');
+      if (S === 'idle' && t > nextIdleAct && t - lastInput > 3500) { idleAct(pick(['sing', 'dance', 'look', 'wave', 'sway', 'nod', 'stretch', 'box', 'scratch', 'nekopaw', 'love', 'walk', 'walk', 'jump', 'spin', 'sway', 'nod', 'look', 'nekopaw', 'wave', 'dance'])); nextIdleAct = t + rnd(8000, 15000); }
+      // موقعِ خواندن هم خودش یه کاری می‌کند (بینِ اسکرولها، نه وسطِ اسکرولِ تند)
+      if (S === 'idle' && t > nextReadAct && t - lastScrollT > 2500 && info().pct > 0.01) { idleAct(pick(['nod', 'sway', 'look', 'sing', 'nekopaw', 'stretch', 'scratch', 'wave', 'love', 'nod', 'sway', 'dance', 'spin'])); if (Math.random() < 0.45) sayK('read', 3000); nextReadAct = t + rnd(20000, 38000); nextIdleAct = t + rnd(9000, 16000); }
+      if (S === 'idle' && t > nextChat) { sayK('read', 3200); nextChat = t + rnd(45000, 70000); }
+      if (S === 'sad' && !sadSaid) { sadSaid = true; sayK('sad', 4200); }
+      if (S === 'stress' && !stressSaid) { stressSaid = true; sayK('stress', 3000); }
+      if (S !== 'stress' && info().pct < 0.85) stressSaid = false;
+      if (S === 'excited' && Math.random() < dt * 0.25 && !sayTill) sayK('fast', 1800);
+      if (ptr.t && t - ptr.t < 300 && !held && !pd) {
+        var q = imgPt(ptr.x, ptr.y), onFace = Math.abs(q[0] - 236) < 60 && Math.abs(q[1] - 175) < 50;
+        if (onFace && S === 'idle') { stareT += dt; if (stareT > 3.2) { stareT = 0; setReact('shy', 3200, 'shy'); } } else stareT = 0;
+      }
+      if (t > nextOutfit && !away && !hideTill && S !== 'sleep') changeOutfit();
+      if (S === 'yarn') yarnChase(dt);
+      if (!bfOn && S === 'idle' && !away && Math.random() < dt * 0.012) { bfOn = true; bfTill = t + rnd(9000, 14000); bfSeed = rnd(0, 9); say('یه پروانه! 🦋', 2400); }
+      if (bfOn && t > bfTill) { bfOn = false; if (S === 'idle') { setReact('jump', 1100); say('گرفتمش… نه، رفت! 🦋', 2400); } }
+      if (t > ambT && !away) { ambT = t + rnd(700, 1600); var mo = new Date().getMonth(); addFx(mo === 11 || mo === 0 || mo === 1 ? 'flake' : 'petal', rnd(20, MW - 20), -10, { vy: rnd(42, 78), vx: rnd(-16, 16), max: 9, s: rnd(0.7, 1.3), vr: rnd(-1.4, 1.4) }); }
+      if (S === 'book') {
+        if (t > bookPageT) { bookPageT = t + rnd(4200, 6500); shoveAll(rnd(-6, 6), -4); }
+        if (t > bookSayT) { bookSayT = t + rnd(6500, 9500); var bl = pick(L('book')); say(bl, 4200); speakFa(bl); }
+      }
+      if (t > nextBreak && S !== 'sleep' && !away) { nextBreak = t + 20 * 60000; setReact('stretch', 3200, 'brk', 4200); }
+      var pg = pageInfo();
+      if (pg) { if (lastPg >= 0 && pg[1] > lastPg && S === 'idle') { if (Math.random() < 0.45) { setReact('celebrate', 1800, 'page', 2200); confetti(); } else idleAct(pick(['wave', 'nekopaw', 'dance', 'jump', 'spin', 'love', 'box'])); } lastPg = pg[1]; }
+      var inf = info();
+      if (inf.m > 900) {
+        var mk = inf.pct >= 0.75 ? 3 : inf.pct >= 0.5 ? 2 : inf.pct >= 0.25 ? 1 : 0;
+        if (mk > mile) { mile = mk; if (S === 'idle' || S === 'excited') { setReact('celebrate', 1800); say(L('mile')[mk - 1] || L('mile')[0], 2400); confetti(); } }
+      }
+      return S;
+    }
+
+
+    // IK دو استخوانی برای دست‌ها
+    var PAW_L = [57, 600], PAW_R = [413, 600];
+    function angN(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; }
+    function ik(tg, side, tx, ty) {
+      var S = side < 0 ? SH_L : SH_R, E = side < 0 ? EL_L : EL_R, Pw = side < 0 ? PAW_L : PAW_R;
+      var l1 = Math.sqrt((E[0] - S[0]) * (E[0] - S[0]) + (E[1] - S[1]) * (E[1] - S[1])), l2 = Math.sqrt((Pw[0] - E[0]) * (Pw[0] - E[0]) + (Pw[1] - E[1]) * (Pw[1] - E[1]));
+      var dx = tx - S[0], dy = ty - S[1], d = Math.sqrt(dx * dx + dy * dy);
+      d = clamp(d, Math.abs(l1 - l2) + 6, l1 + l2 - 1);
+      var base = Math.atan2(dy, dx), a1 = Math.acos(clamp((l1 * l1 + d * d - l2 * l2) / (2 * l1 * d), -1, 1));
+      var best = null;
+      for (var k = -1; k <= 1; k += 2) {
+        var ua = base + k * a1, ex = S[0] + Math.cos(ua) * l1, ey = S[1] + Math.sin(ua) * l1;
+        var sc = (side < 0 ? -ex : ex) + ey * 0.45 - Math.abs(ey - (S[1] + 95)) * 0.15;
+        if (!best || sc > best.sc) best = { sc: sc, ua: ua, ex: ex, ey: ey };
+      }
+      var px = S[0] + Math.cos(base) * d, py = S[1] + Math.sin(base) * d;
+      var rotS = angN(best.ua - Math.atan2(E[1] - S[1], E[0] - S[0]));
+      var la = Math.atan2(py - best.ey, px - best.ex);
+      var rotE = angN(la - Math.atan2(Pw[1] - E[1], Pw[0] - E[0]) - rotS);
+      rotS = clamp(rotS, -2.35, 2.35); rotE = clamp(rotE, -1.85, 1.85);
+      if (side < 0) { tg.shL = rotS; tg.elL = -rotE; } else { tg.shR = -rotS; tg.elR = rotE; }
+    }
+    function setTargets(S, dt) {
+      var t = now();
+      var tg = { ax: 0, ay: 0, az: 0, bx: 0, hop: 0, lean: 0, sq: 0, mOpen: 0, blush: 0, earT: 0, tailWag: 1, legs: 0, shake: 0, shL: 0, elL: 0, shR: 0, elR: 0, lgL: 0, lgR: 0, liftL: 0, liftR: 0, shift: 0, footL: 0, footR: 0, tailAmp: 1 };
+      var hl = 0, hr = 0, mm = 0, lid = 0, sp = false;
+      var r = rect(), cx = r.left + r.width / 2, cy = r.top + r.height * 0.2, gx = 0, gy = 0;
+      if (ptr.t && t - ptr.t < 3000) { gx = clamp((ptr.x - cx) / 260, -1, 1); gy = clamp((ptr.y - cy) / 300, -1, 1); }
+      else {
+        if (t > nextGlance) { glanceTill = t + rnd(1200, 2200); nextGlance = t + rnd(6000, 11000); }
+        if (t < glanceTill) { gx = 0; gy = 0; }
+        else { gx = clamp((window.innerWidth / 2 - cx) / 400, -0.7, 0.7) * 0.4 + Math.sin(t / 1150) * 0.55; gy = 0.55 + Math.sin(t / 575) * 0.09; } // چشمها خطهای خواندن را دنبال می‌کنند
+      }
+      tg.ax = gx * 0.85 + Math.sin(t / 470) * 0.03; tg.ay = gy * 0.6; if (bfOn && S === 'idle') { tg.ax = Math.sin(tm * 0.9 + bfSeed) * 0.95; tg.ay = -0.25 + Math.sin(tm * 2.3 + bfSeed) * 0.3; tg.earT = 0.7; } tg.az = Math.sin(t / 1400) * 0.045 - gx * 0.05; tg.bx = Math.sin(t / 1900) * 0.022; tg.lean = Math.sin(t / 2600 + 0.8) * 0.014; tg.shift = Math.sin(t / 3400) * 7; spinFlare = 0; turnA = 0;
+      switch (S) {
+        case 'excited': hl = hr = 1; mm = 1; tg.mOpen = 0.6; tg.hop = reduced ? 0 : -Math.abs(Math.sin(t / 110)) * 17; tg.sq = Math.sin(t / 110) * 0.35; tg.az = Math.sin(t / 220) * 0.07; tg.bx = Math.sin(t / 220) * 0.04; tg.shift = Math.sin(t / 220) * 8; tg.tailWag = 3; tg.tailAmp = 1.6; tg.blush = 0.6; if (Math.random() < dt * 4) addFx('spark', rnd(60, 500), rnd(40, 500), { max: 0.8 }); break;
+        case 'stress': mm = 3; tg.earT = -0.3; tg.tailWag = 2.4; tg.tailAmp = 1.5; tg.ax = Math.sin(t / 160) * 0.5; tg.ay = 0.3; tg.az = Math.sin(t / 90) * 0.03; tg.shake = 0.8; tg.sq = 0.3; tg.shift = Math.sin(t / 130) * 4; if (Math.random() < dt * 0.6) addFxH('drop', -95, -40, { vy: 40, max: 1.2, s: 1.2 }); break;
+        case 'sad': mm = 4; lid = 0.45; tg.ay = 0.95; tg.az = 0.07; tg.bx = 0.035; tg.lean = 0.03; tg.sq = 0.4; tg.hop = 5; tg.shift = -5; tg.earT = -0.55; tg.tailWag = 0.25; tg.tailAmp = 0.4; if (Math.random() < dt * 1.4) { var e = Math.random() < 0.5 ? EYE_L : EYE_R, ep = deform(e[0], e[1] + 12, -1); addFx('drop', ep[0], ep[1], { vy: 60, g: 140, max: 1.1, s: 0.8 }); } break;
+        case 'sleep': lid = 1; tg.az = 0.1 + Math.sin(t / 900) * 0.04; tg.ay = 0.65 + Math.sin(t / 900 + 0.6) * 0.28; tg.ax = -0.2; mm = 2; tg.mOpen = 0.08 + Math.max(0, Math.sin(t / 900)) * 0.08; tg.sq = Math.sin(t / 900) * 0.18; tg.shift = Math.sin(t / 1800) * 4; tg.earT = -0.4; tg.tailWag = 0.15; tg.tailAmp = 0.5; if (Math.random() < dt * 0.8) addFxH('z', 100, -90, { vx: 25, vy: -35, max: 2.4, s: rnd(0.8, 1.3) }); break;
+        case 'yawn': lid = 1; tg.mOpen = Math.sin(clamp((t - reactT0) / 2400, 0, 1) * Math.PI); mm = 2; tg.ay = -0.55; tg.az = -0.06; tg.sq = -0.55; tg.earT = -0.3; break;
+        case 'pat': hl = hr = 1; tg.blush = 1; tg.earT = -0.55; tg.tailWag = 3; tg.tailAmp = 1.5; tg.az = Math.sin(t / 300) * 0.09; tg.bx = Math.sin(t / 300 - 0.5) * 0.04; tg.shift = Math.sin(t / 300) * 7; tg.ay = -0.35; tg.ax = Math.sin(t / 300) * 0.25; tg.shake = 0.35; tg.hop = -Math.abs(Math.sin(t / 300)) * 4; if (Math.random() < dt * 2.5) addFxH('heart', rnd(-90, 90), -100, { vy: -60, max: 1.4, s: rnd(0.8, 1.1) }); break;
+        case 'poke': case 'curious': R_(298, 292 + Math.sin(t / 400) * 5); L_(84, 586); break;
+        case 'ear': hl = hr = 1; tg.earT = 0.4; tg.az = -0.1; tg.ay = -0.25; tg.hop = -6; mm = 2; tg.mOpen = 0.35; break;
+        case 'tickle': hl = hr = 1; mm = 1; tg.mOpen = 0.9; tg.blush = 0.9; tg.az = Math.sin(t / 85) * 0.09 + Math.sin(t / 53) * 0.04; tg.bx = Math.sin(t / 70) * 0.055; tg.shift = Math.sin(t / 65) * 11; tg.sq = Math.sin(t / 80) * 0.45; tg.hop = -Math.abs(Math.sin(t / 95)) * 9; tg.shake = 2.2; tg.tailWag = 3.5; tg.tailAmp = 1.7; break;
+        case 'hiss': mm = 1; tg.mOpen = 0.65; tg.earT = -1; tg.tailWag = 4; tg.tailAmp = 2.1; tg.ax = 0.65; tg.az = 0.06; tg.sq = -0.45; tg.lean = -0.07; tg.shift = -9; tg.shake = 0.8; break;
+        case 'curious': tg.ax = 0.1; tg.ay = -0.12; tg.az = 0.17; tg.shift = 6; tg.earT = 0.3; break;
+        case 'surprise': mm = 2; tg.mOpen = 0.55; tg.earT = 0.55; tg.ax = 0; tg.ay = -0.2; tg.hop = -17; tg.sq = -0.55; tg.tailAmp = 1.8; break;
+        case 'annoy': mm = 4; tg.earT = -0.45; tg.ax = 0.65; tg.az = -0.08; tg.shift = -7; lid = 0.32; tg.tailWag = 3; tg.tailAmp = 1.9; break;
+        case 'angry': mm = 4; tg.earT = -0.85; tg.ax = 0.9; tg.ay = -0.12; tg.lean = 0.07; tg.sq = 0.25; lid = 0.38; tg.tailWag = 4; tg.tailAmp = 2; tg.shake = 1.4; break;
+        case 'shy': tg.blush = 1; tg.earT = -0.55; tg.az = 0.14; tg.bx = 0.045; tg.shift = -8; tg.ay = 0.75; lid = 0.4; mm = 3; tg.ax = -0.45; tg.tailAmp = 0.6; break;
+        case 'hide': case 'peek': tg.lean = -hideSide * 0.14; tg.ax = -hideSide * 0.6; tg.az = -hideSide * 0.08; tg.blush = 0.7; tg.earT = 0.2; break;
+        case 'sing': hl = hr = 1; mm = 2; tg.mOpen = 0.25 + Math.abs(Math.sin(t / 260)) * 0.45; tg.az = Math.sin(t / 420) * 0.1; tg.bx = Math.sin(t / 420 - 0.5) * 0.04; tg.shift = Math.sin(t / 420) * 10; tg.hop = -Math.abs(Math.cos(t / 420)) * 5; tg.tailWag = 2; tg.tailAmp = 1.3; if (Math.random() < dt * 1.5) addFxH('note', rnd(80, 140) * (Math.random() < 0.5 ? -1 : 1), -60, { vy: -45, vx: rnd(-15, 15), max: 2, s: rnd(0.9, 1.2), c: pick(['#7aa7ff', '#ff86b0', '#8ad7a8']) }); break;
+        case 'dance': hl = hr = 1; mm = 1; tg.mOpen = 0.5; tg.az = Math.sin(t / 230 + 0.6) * 0.12; tg.bx = Math.sin(t / 230) * 0.08; tg.lean = Math.sin(t / 230 - 0.7) * 0.055; tg.shift = Math.sin(t / 230) * 14; tg.hop = reduced ? 0 : -Math.abs(Math.sin(t / 230)) * 19; tg.sq = Math.sin(t / 115) * 0.22; tg.tailWag = 3; tg.tailAmp = 1.6; if (Math.random() < dt * 1.5) addFx('note', rnd(80, 480), rnd(80, 300), { vy: -40, max: 1.6, c: pick(['#7aa7ff', '#ff86b0']) }); break;
+        case 'sway': tg.az = Math.sin(t / 600 + 0.5) * 0.1; tg.bx = Math.sin(t / 600) * 0.08; tg.lean = Math.sin(t / 600 - 0.6) * 0.05; tg.shift = Math.sin(t / 600) * 13; tg.hop = -Math.abs(Math.cos(t / 600)) * 5; mm = 0; tg.blush = 0.3; tg.tailAmp = 1.25; break;
+        case 'nod': tg.ay = 0.35 + Math.sin(t / 220) * 0.4; tg.bx = Math.sin(t / 220 - 0.6) * 0.03; tg.az = Math.sin(t / 440) * 0.04; break;
+        case 'look': tg.ax = Math.sin(t / 600) * 0.95; tg.bx = Math.sin(t / 600 - 0.55) * 0.05; tg.shift = Math.sin(t / 600 - 0.4) * 8; tg.ay = -0.22; tg.az = Math.sin(t / 600) * 0.05; tg.earT = 0.4; tg.tailAmp = 1.3; break;
+        case 'wave': hl = hr = 1; mm = 1; tg.mOpen = 0.55; tg.az = 0.08 + Math.sin(t / 280) * 0.04; tg.bx = Math.sin(t / 280) * 0.035; tg.shift = Math.sin(t / 280) * 6; tg.ax = 0.15; tg.ay = -0.1; tg.hop = -Math.abs(Math.sin(t / 180)) * 9; tg.tailWag = 2.5; tg.tailAmp = 1.4; break;
+        case 'happy': hl = hr = 1; mm = 1; tg.mOpen = 0.5; tg.blush = 0.7; tg.hop = -Math.abs(Math.sin(t / 165)) * 11; tg.sq = Math.sin(t / 165) * 0.3; tg.az = Math.sin(t / 330) * 0.07; tg.shift = Math.sin(t / 330) * 7; tg.tailWag = 2.5; tg.tailAmp = 1.5; break;
+        case 'celebrate': hl = hr = 1; mm = 1; tg.mOpen = 0.7; tg.hop = reduced ? 0 : -Math.abs(Math.sin(t / 130)) * 21; tg.sq = Math.sin(t / 130) * 0.35; tg.az = Math.sin(t / 260) * 0.09; tg.shift = Math.sin(t / 260) * 9; tg.tailWag = 3; tg.tailAmp = 1.7; break;
+        case 'wink': hr = 1; mm = 1; tg.mOpen = 0.35; tg.blush = 0.7; tg.az = -0.11; tg.shift = 7; tg.hop = -6; break;
+        case 'held': mm = 2; tg.mOpen = 0.45; tg.legs = 1; tg.earT = 0.45; tg.ax = 0; tg.ay = 0.35; tg.lean = clamp(-vel.x * 0.25, -0.35, 0.35) + Math.sin(t / 320) * 0.05; tg.shift = Math.sin(t / 320) * 7; tg.tailWag = 3; tg.tailAmp = 1.5; break;
+        case 'fly': hl = hr = 1; mm = 1; tg.mOpen = 0.8; tg.legs = 1; tg.lean = clamp(vel.x * 0.3, -0.5, 0.5); tg.az = Math.sin(t / 180) * 0.06; tg.sq = -0.35; tg.earT = 0.55; tg.tailWag = 3.5; tg.tailAmp = 1.9; break;
+        case 'dizzy': sp = true; lid = 2; mm = 3; tg.az = Math.sin(t / 250) * 0.14; tg.bx = Math.sin(t / 250 - 0.5) * 0.06; tg.lean = Math.sin(t / 250) * 0.07; tg.shift = Math.sin(t / 250) * 13; tg.hop = -Math.abs(Math.sin(t / 250)) * 6; tg.earT = -0.35; tg.tailAmp = 1.4; break;
+        case 'stretch': lid = 1; mm = 2; tg.mOpen = 0.85; tg.ay = -0.8; tg.sq = -0.9; tg.az = Math.sin(t / 500) * 0.05; tg.earT = 0.35; tg.tailAmp = 1.4; break;
+        case 'box': hl = hr = 1; mm = 1; tg.mOpen = 0.6; tg.tailWag = 3; tg.tailAmp = 1.4; tg.ax = Math.sin(t / 130) * 0.22; tg.bx = Math.sin(t / 130) * 0.06; tg.shift = Math.sin(t / 130) * 9; tg.az = Math.sin(t / 130) * 0.05; tg.hop = -Math.abs(Math.sin(t / 130)) * 8; break;
+        case 'scratch': mm = 3; tg.az = 0.16; tg.ay = -0.28; tg.ax = 0.35; tg.shift = 6; tg.earT = -0.25; lid = 0.3; if (Math.random() < dt * 1.2) addFxH('q', 110, -80, { vy: -20, max: 1.2 }); break;
+        case 'nekopaw': hl = hr = 1; mm = 1; tg.mOpen = 0.35; tg.az = -0.09 + Math.sin(t / 320) * 0.04; tg.shift = Math.sin(t / 320) * 7; tg.hop = -Math.abs(Math.sin(t / 320)) * 6; tg.tailWag = 2.5; tg.tailAmp = 1.5; tg.blush = 0.5; break;
+        case 'love': hl = hr = 1; mm = 1; tg.mOpen = 0.4; tg.blush = 1; tg.tailWag = 2.5; tg.tailAmp = 1.5; tg.az = Math.sin(t / 400) * 0.07; tg.shift = Math.sin(t / 400) * 8; tg.hop = -Math.abs(Math.sin(t / 200)) * 8; if (Math.random() < dt * 3) addFxH('heart', rnd(-60, 60), -200, { vy: -70, vx: rnd(-30, 30), max: 1.5, s: rnd(0.9, 1.4) }); break;
+        case 'highfive': hl = hr = 1; mm = 1; tg.mOpen = 0.6; tg.tailWag = 3; tg.tailAmp = 1.6; tg.hop = -15; tg.lean = pawSide * 0.07; tg.shift = pawSide * 9; tg.az = pawSide * 0.06; break;
+        case 'walk': mm = talkTill > t ? 0 : 1; tg.mOpen = 0.2; tg.ax = walkDir * 0.55; tg.az = Math.sin(t / 200) * 0.06; tg.bx = Math.sin(t / 200) * 0.05; tg.lean = walkDir * 0.055 + Math.sin(t / 200) * 0.02; tg.shift = Math.sin(t / 200) * 6; tg.hop = -Math.abs(Math.sin(t / 200)) * 9; tg.sq = Math.sin(t / 100) * 0.12; tg.tailWag = 2; tg.tailAmp = 1.35; break;
+        case 'jump': hl = hr = 1; mm = 1; tg.mOpen = 0.7; tg.tailWag = 3; break;
+        case 'spin': hl = hr = 1; mm = 1; tg.mOpen = 0.5; tg.tailWag = 3; break;
+        case 'yarn': hl = hr = 1; mm = 1; tg.mOpen = 0.45; tg.ax = yarnDir * 0.75; tg.ay = 0.25; tg.az = yarnDir * 0.07; tg.lean = yarnDir * 0.08; tg.hop = -Math.abs(Math.sin(t / 150)) * 11; tg.sq = Math.sin(t / 150) * 0.25; tg.tailWag = 3.5; tg.tailAmp = 1.8; tg.earT = 0.35; break;
+        case 'eat': tg.ay = 0.3 + Math.sin(t / 140) * 0.08; tg.blush = 0.8; tg.eyeHappy = 0.8; tg.tailWag = 2.2; tg.tailAmp = 1; mm = 2; tg.mOpen = 0.25 + Math.abs(Math.sin(t / 140)) * 0.45; break;
+        case 'book': tg.ay = 0.62; tg.ax = Math.sin(t / 1150) * 0.55; tg.az = Math.sin(t / 2300) * 0.05; tg.bx = 0.03; tg.blush = 0.35; tg.tailWag = 0.8; tg.tailAmp = 0.7; tg.earT = 0.1; mm = talkTill > t ? 2 : 0; tg.mOpen = talkTill > t ? 0.2 + Math.abs(Math.sin(t / 90)) * 0.3 : 0; break;
+        case 'stomp': mm = 4; lid = 0.35; tg.earT = -0.85; tg.ax = 0.45; tg.lean = 0.08; tg.shake = 1.2; tg.tailAmp = 2; break;
+        default: break;
+      }
+      // ---- ژستِ دست و پا (IK: جای پنجه را می‌دهیم، زاویهٔ شانه/آرنج حساب می‌شود) ----
+      var w1 = Math.sin(t / 230), e0 = (t - reactT0) / 1000, sn;
+      function L_(x, y) { ik(tg, -1, x, y); } function R_(x, y) { ik(tg, 1, x, y); }
+      switch (S) {
+        case 'excited': sn = Math.sin(t / 110) * 20; L_(112, 248 + sn); R_(358, 248 - sn); tg.liftL = Math.max(0, Math.sin(t / 110)) * 0.5; tg.liftR = Math.max(0, -Math.sin(t / 110)) * 0.5; tg.footL = Math.sin(t / 110) * 0.7; tg.footR = -Math.sin(t / 110) * 0.7; break;
+        case 'stress': sn = Math.sin(t / 45) * 3; L_(203 + sn, 348); R_(269 - sn, 348); tg.lgL = tg.lgR = -0.05; tg.footL = -0.3; tg.footR = 0.3; break;
+        case 'sad': sn = Math.sin(t / 700) * 6; L_(88 + sn, 614); R_(382 + sn, 614); tg.lgL = tg.lgR = -0.04; tg.footL = -0.25; tg.footR = 0.25; break;
+        case 'yawn': case 'stretch': sn = Math.sin(clamp((t - reactT0) / 2400, 0, 1) * Math.PI); L_(168 - sn * 55, 60 - sn * 52); R_(304 + sn * 55, 60 - sn * 52); tg.liftL = tg.liftR = sn * 0.25; tg.footL = -sn * 0.4; tg.footR = sn * 0.4; break;
+        case 'pat': case 'shy': case 'hide': case 'peek': sn = Math.sin(t / 180) * 11; L_(198, 376 + sn); R_(274, 374 - sn); tg.lgL = tg.lgR = -0.05; tg.liftL = Math.max(0, Math.sin(t / 180)) * 0.22; tg.liftR = Math.max(0, -Math.sin(t / 180)) * 0.22; break;
+        case 'poke': case 'curious': R_(300, 300); break;
+        case 'ear': sn = Math.sin(t / 90) * 7; L_(130 + sn, 76); R_(340 - sn, 70); tg.liftL = tg.liftR = 0.2; break;
+        case 'tickle': sn = Math.sin(t / 85) * 34; L_(112 + sn, 330 + Math.cos(t / 70) * 26); R_(358 - sn, 330 + Math.sin(t / 75) * 26); tg.liftL = Math.max(0, Math.sin(t / 90)) * 0.75; tg.liftR = Math.max(0, -Math.sin(t / 90)) * 0.75; tg.footL = Math.sin(t / 90); tg.footR = -Math.sin(t / 90); break;
+        case 'hiss': sn = Math.sin(t / 70) * 6; L_(100, 218 + sn); R_(370, 218 - sn); tg.lgL = tg.lgR = 0.07; tg.footL = -0.8; tg.footR = 0.8; break;
+        case 'surprise': L_(28, 300); R_(442, 300); tg.liftL = tg.liftR = 0.3; tg.footL = -0.6; tg.footR = 0.6; break;
+        case 'annoy': L_(196, 430); R_(276, 430); tg.liftR = Math.max(0, Math.sin(t / 110)) * 0.45; tg.footR = Math.sin(t / 110) * 0.5; break;
+        case 'angry': case 'stomp': sn = Math.sin(t / 60) * 9; L_(168, 334 + sn); R_(302, 334 - sn); tg.liftL = Math.max(0, Math.sin(t / 120)) * 0.65; tg.liftR = Math.max(0, -Math.sin(t / 120)) * 0.65; tg.footL = Math.sin(t / 120) * 0.6; tg.footR = -Math.sin(t / 120) * 0.6; if (Math.random() < dt * 1.5) addFx('puff', rnd(230, 400), 988, { vx: rnd(-25, 25), vy: -14, max: 0.6, s: 0.8 }); break;
+        case 'sing': R_(302 + Math.cos(t / 420) * 38, 332 + Math.sin(t / 420) * 32); L_(74 + Math.sin(t / 420) * 16, 470 + Math.cos(t / 420) * 12); tg.liftL = Math.max(0, Math.sin(t / 420)) * 0.25; tg.liftR = Math.max(0, -Math.sin(t / 420)) * 0.25; break;
+        case 'dance': L_(80 - w1 * 42, 350 - w1 * 105); R_(390 - w1 * 42, 350 + w1 * 105); tg.liftL = Math.max(0, w1) * 0.7; tg.liftR = Math.max(0, -w1) * 0.7; tg.footL = w1; tg.footR = -w1; tg.lgL = Math.max(0, w1) * 0.09; tg.lgR = Math.max(0, -w1) * 0.09; break;
+        case 'sway': sn = Math.sin(t / 600 - 0.9); L_(74 + sn * 28, 588 + Math.cos(t / 600) * 7); R_(396 + sn * 28, 588 + Math.cos(t / 600 + 0.5) * 7); tg.liftL = Math.max(0, Math.sin(t / 600)) * 0.18; tg.liftR = Math.max(0, -Math.sin(t / 600)) * 0.18; tg.footL = Math.sin(t / 600) * 0.35; tg.footR = Math.sin(t / 600) * 0.35; break;
+        case 'look': R_(306 + Math.sin(t / 600) * 26, 104); L_(78, 588); break;
+        case 'wave': case 'hello': R_(402 + Math.sin(t / 95) * 17, 162 + Math.cos(t / 95) * 7); L_(76 + Math.sin(t / 280) * 8, 588); tg.liftR = 0.3; break;
+        case 'happy': sn = Math.sin(t / 165) * 16; L_(98, 462 + sn); R_(372, 462 - sn); tg.liftL = Math.max(0, Math.sin(t / 165)) * 0.35; tg.liftR = Math.max(0, -Math.sin(t / 165)) * 0.35; break;
+        case 'celebrate': sn = Math.sin(t / 130) * 15; L_(70, 78 + sn); R_(400, 78 - sn); tg.liftL = tg.liftR = Math.abs(Math.sin(t / 130)) * 0.45; tg.footL = -0.7; tg.footR = 0.7; break;
+        case 'wink': R_(322, 200 + Math.sin(t / 300) * 5); L_(80, 586); break;
+        case 'held': sn = Math.sin(t / 110) * 42; L_(44, 168 + sn); R_(426, 168 - sn); tg.lgL = Math.sin(t / 130) * 0.16; tg.lgR = -Math.sin(t / 130) * 0.16; tg.liftL = Math.max(0, Math.sin(t / 130)) * 0.7; tg.liftR = Math.max(0, -Math.sin(t / 130)) * 0.7; tg.footL = Math.sin(t / 130); tg.footR = -Math.sin(t / 130); break;
+        case 'fly': sn = Math.sin(t / 100) * 18; L_(66, 44 + sn); R_(404, 44 - sn); tg.liftL = tg.liftR = 0.5; tg.footL = -0.8; tg.footR = 0.8; break;
+        case 'dizzy': sn = Math.sin(t / 250) * 34; L_(48 + sn, 470 + Math.cos(t / 250) * 20); R_(422 + sn, 470 - Math.cos(t / 250) * 20); tg.lgL = tg.lgR = 0.07; tg.footL = Math.sin(t / 250) * 0.7; tg.footR = -Math.sin(t / 250) * 0.7; break;
+        case 'box': var pL = Math.pow(Math.max(0, Math.sin(t / 130)), 1.6), pR = Math.pow(Math.max(0, -Math.sin(t / 130)), 1.6); L_(164 + pL * 56, 330 - pL * 62); R_(306 - pR * 56, 330 - pR * 62); tg.liftL = Math.max(0, -Math.sin(t / 130)) * 0.4; tg.liftR = Math.max(0, Math.sin(t / 130)) * 0.4; tg.footL = Math.sin(t / 130) * 0.6; tg.footR = -Math.sin(t / 130) * 0.6; if (Math.random() < dt * 2.5) addFx('spark', rnd(120, 520), rnd(250, 420), { max: 0.5, s: 0.8 }); break;
+        case 'scratch': R_(302 + Math.sin(t / 55) * 9, 40 + Math.cos(t / 55) * 7); L_(82, 588); break;
+        case 'nekopaw': R_(338 + Math.sin(t / 160) * 10, 196 + Math.sin(t / 160) * 38); L_(202, 336); tg.liftL = 0.25; tg.liftR = Math.max(0, Math.sin(t / 320)) * 0.3; break;
+        case 'love': sn = Math.sin(t / 200) * 9; L_(204, 26 + sn); R_(268, 26 + sn); tg.liftL = tg.liftR = Math.abs(Math.sin(t / 200)) * 0.3; break;
+        case 'highfive': if (pawSide < 0) { L_(44, 205); R_(396, 590); } else { R_(426, 205); L_(74, 590); } break;
+        case 'walk': var wp = t / 200; L_(74 + Math.sin(wp) * 27, 588 + Math.cos(wp) * 6); R_(396 - Math.sin(wp) * 27, 588 - Math.cos(wp) * 6); tg.liftL = Math.max(0, Math.sin(wp + 0.7)) * 0.62; tg.liftR = Math.max(0, -Math.sin(wp + 0.7)) * 0.62; tg.footL = Math.sin(wp); tg.footR = -Math.sin(wp); tg.lgL = Math.sin(wp) * 0.06; tg.lgR = -Math.sin(wp) * 0.06; if (Math.random() < dt * 2.2) addFx('puff', rnd(250, 390), 990, { vx: -walkDir * 34, vy: -13, max: 0.65, s: 0.75 }); break;
+        case 'jump':
+          if (e0 < 0.3) { jumpLanded = false; var jc = e0 / 0.3; tg.sq = jc * 1.05; tg.hop = jc * 7; L_(86, 520); R_(384, 520); tg.liftL = tg.liftR = 0.12; }
+          else if (e0 < 1.0) { var ja = (e0 - 0.3) / 0.7; tg.hop = reduced ? 0 : -Math.sin(ja * Math.PI) * 128; tg.sq = -0.5 + ja * 0.4; L_(58, 36); R_(412, 36); tg.liftL = tg.liftR = 0.65; tg.footL = -0.7; tg.footR = 0.7; }
+          else { if (!jumpLanded) { jumpLanded = true; shoveAll(0, 30); for (var jd = 0; jd < 6; jd++) addFx('puff', rnd(190, 440), 990, { vx: rnd(-55, 55), vy: -16, max: 0.8, s: 0.95 }); } tg.sq = 0.85 * Math.max(0, 1 - (e0 - 1.0) / 0.32); L_(64, 470); R_(406, 470); }
+          break;
+        case 'spin': { if (e0 < 0.2) { spinLanded = false; tg.sq = (e0 / 0.2) * 0.8; tg.lean = -0.09; tg.az = -0.08; L_(88, 500); R_(382, 500); } else { var sp2 = clamp((e0 - 0.2) / 1.45, 0, 1), pp = sp2 - Math.sin(sp2 * Math.PI * 2) / (Math.PI * 2); turnA = reduced ? 0 : pp * Math.PI * 2; spinFlare = reduced ? 0 : Math.sin(pp * Math.PI); tg.hop = -Math.sin(pp * Math.PI) * 26; tg.sq = Math.sin(pp * Math.PI * 2) * 0.3; tg.lean = Math.sin(pp * Math.PI * 2) * 0.06; tg.az = Math.sin(pp * Math.PI * 2) * 0.1; L_(108 - spinFlare * 26, 338 - spinFlare * 40); R_(362 + spinFlare * 26, 338 - spinFlare * 40); tg.liftL = tg.liftR = Math.sin(pp * Math.PI) * 0.4; tg.footL = -spinFlare * 0.8; tg.footR = spinFlare * 0.8; if (sp2 >= 1 && !spinLanded) { spinLanded = true; shoveAll(14, 18); for (var sd = 0; sd < 5; sd++) addFx('spark', rnd(150, 480), rnd(120, 520), { max: 0.9 }); } } } break;
+        case 'yarn': sn = Math.sin(t / 130); if (yarn.held) { L_(202, 372 + Math.sin(t / 160) * 9); R_(268, 372 - Math.sin(t / 160) * 9); tg.liftL = tg.liftR = 0.18; } else if (yarnDir > 0) { R_(392 + sn * 30, 330 + Math.cos(t / 130) * 46); L_(92, 520 + sn * 18); tg.liftL = Math.max(0, Math.sin(t / 150)) * 0.55; tg.liftR = Math.max(0, -Math.sin(t / 150)) * 0.55; tg.footL = Math.sin(t / 150); tg.footR = -Math.sin(t / 150); } else { L_(78 - sn * 30, 330 + Math.cos(t / 130) * 46); R_(378, 520 + sn * 18); tg.liftL = Math.max(0, Math.sin(t / 150)) * 0.55; tg.liftR = Math.max(0, -Math.sin(t / 150)) * 0.55; tg.footL = Math.sin(t / 150); tg.footR = -Math.sin(t / 150); } break;
+        case 'eat': L_(186, 300 + Math.sin(t / 140) * 7); R_(286, 300 - Math.sin(t / 140) * 7); tg.liftL = tg.liftR = 0.5; break;
+        case 'book': L_(128, 512 + Math.sin(t / 900) * 5); R_(344, 512 - Math.sin(t / 900) * 5); tg.liftL = tg.liftR = 0.12; break;
+        case 'sleep': sn = Math.sin(t / 900) * 5; L_(76, 604 + sn); R_(394, 604 + sn); break;
+        default: L_(68 + Math.sin(t / 620) * 9, 590 + Math.cos(t / 620) * 8); R_(402 - Math.sin(t / 620 + 0.6) * 9, 590 + Math.cos(t / 620 + 0.6) * 8); tg.liftL = Math.max(0, Math.sin(t / 1700)) * 0.14; tg.liftR = Math.max(0, -Math.sin(t / 1700)) * 0.14; tg.footL = Math.sin(t / 1700) * 0.3; tg.footR = Math.sin(t / 1700) * 0.3; break;
+      }
+      if (talkTill > t && mm === 0) { mm = 2; tg.mOpen = 0.15 + Math.abs(Math.sin(t / 75)) * 0.35; }
+      hapL = hl; hapR = hr; mouthMode = mm; spiral = sp;
+      // پلک
+      if (t > nextBlink) { blinkT = t; nextBlink = t + (Math.random() < 0.2 ? 280 : rnd(2600, 6000)); }
+      var bd = t - blinkT, b = 0; if (bd < 170) b = bd < 80 ? bd / 80 : 1 - (bd - 80) / 90;
+      T.lidL = lid >= 2 ? 2 : Math.max(lid, b); T.lidR = T.lidL;
+      if (t > nextTwitch) { nextTwitch = t + rnd(3500, 9000); if (Math.random() < 0.5) spEarL.v += 0.3; else spEarR.v += 0.3; }
+      for (var k in tg) T[k] = tg[k];
+    }
+    function ease(dt) {
+      var k = 1 - Math.pow(0.002, dt), kf = 1 - Math.pow(0.000001, dt);
+      for (var key in P) {
+        var target = T[key]; if (target == null) continue;
+        if (key === 'lidL' || key === 'lidR') { P[key] = (target >= 2 || P[key] >= 2) ? target : P[key] + (target - P[key]) * kf; continue; }
+        var kk = (key === 'hop' || key === 'mOpen' || key === 'shL' || key === 'shR' || key === 'elL' || key === 'elR' || key === 'lgL' || key === 'lgR' || key === 'liftL' || key === 'liftR' || key === 'footL' || key === 'footR') ? kf : (key === 'bx' || key === 'lean' || key === 'shift' ? k * 0.55 : Math.min(0.5, k * 1.2));
+        P[key] += (target - P[key]) * kk;
+      }
+      breath = Math.sin(tm * (state === 'sleep' ? 1.2 : 2.0));
+      var prevAz = P.az;
+      spEarL.step(P.earT); spEarR.step(P.earT);
+      var breeze = Math.sin(tm * 0.9) * 5 + Math.sin(tm * 1.7 + 1.2) * 2.5;
+      spHairL.step(-P.ax * 13 - P.lean * 52 - P.bx * 90 + breeze);
+      spHairR.step(-P.ax * 13 - P.lean * 52 - P.bx * 90 + breeze * 0.85 + Math.sin(tm * 1.1 + 2) * 2);
+      spTail.step(-P.bx * 2.2 - P.lean * 0.9); spHem.step(-P.bx * 55 - P.lean * 42 + Math.sin(tm * 1.3) * 3);
+      spBang.step(-P.ax * 5 - P.az * 28 + breeze * 0.25);
+      spLockL.step(-P.ax * 8 - P.az * 65 - P.lean * 38 + breeze * 0.5);
+      spLockR.step(-P.ax * 8 - P.az * 65 - P.lean * 38 + breeze * 0.45);
+      spChest.step(0);
+    }
+
+    /* ---------- حلقهٔ اصلی ---------- */
+    var lastF = 0, raf = 0, lastHop = 0, lastAx = 0, lastLean = 0, lastShift = 0, jumpLanded = false, spinLanded = false;
+    function frame(ts) {
+      raf = 0;
+      if (document.hidden || root.classList.contains('off')) return;
+      var dt = lastF ? Math.min(0.05, (ts - lastF) / 1000) : 0.016; lastF = ts; tm += dt;
+      if (flying) flyStep(dt);
+      yarnBallStep(dt);
+      if (curS === 'walk' && !held) {
+        facing = walkDir;
+        var wr = rect(), nx = wr.left + walkDir * 42 * dt;
+        if (nx < 4 || nx > window.innerWidth - cssW - 4) { walkDir = -walkDir; facing = walkDir; nx = clamp(nx, 4, window.innerWidth - cssW - 4); }
+        root.style.left = nx + 'px'; root.style.right = 'auto';
+        if (reactTill - now() < 60) { savePos(); bubbleSide(); }
+      }
+      var S = behave(dt); curS = S;
+      setTargets(S, dt); ease(dt);
+      flip += clamp(facing - flip, -dt * 5.2, dt * 5.2); if (Math.abs(facing - flip) < 0.01) flip = facing;
+      showBack = Math.cos(turnA) < 0;
+      var dh = P.hop - lastHop; lastHop = P.hop; if (Math.abs(dh) > 0.05) shoveAll(0, -dh);
+      var da = P.ax - lastAx; lastAx = P.ax; spHairL.v -= da * 16; spHairR.v -= da * 16; spLockL.v -= da * 11; spLockR.v -= da * 11; spBang.v -= da * 5;
+      if (Math.abs(dh) > 0.05) spChest.v += dh * 0.12;
+      var dl = P.lean - lastLean, ds = P.shift - lastShift; lastLean = P.lean; lastShift = P.shift;
+      spHairL.v -= dl * 2.2 + ds * 0.05; spHairR.v -= dl * 2.2 + ds * 0.05; spHem.v -= dl * 1.4 + ds * 0.04;
+      if (ready === 4) renderModel();
+      renderFx(dt);
+      raf = requestAnimationFrame(frame);
+    }
+    function kick() { if (!raf) { lastF = 0; raf = requestAnimationFrame(frame); } }
+
+    /* ---------- کشیدن / پرت‌کردن ---------- */
+    var pd = null, lastTap = null;
+    function onDown(e) {
+      if (menu.classList.contains('show')) closeMenu();
+      var r = rect();
+      pd = { x: e.clientX, y: e.clientY, sx: r.left, sy: r.top, t: now(), reg: hitRegion(e.clientX, e.clientY), moved: 0, mode: '', lx: e.clientX, ly: e.clientY, lt: now() };
+      try { root.setPointerCapture(e.pointerId); } catch (er) {}
+      pd.lp = setTimeout(function () { if (pd && !pd.mode && pd.moved < 8) { pd.mode = 'menu'; openMenu(); } }, 560);
+      lastInput = now();
+      e.preventDefault();
+    }
+    function onMove(e) {
+      ptr.x = e.clientX; ptr.y = e.clientY; ptr.t = now();
+      if (!pd) return;
+      var dx = e.clientX - pd.x, dy = e.clientY - pd.y, d = Math.sqrt(dx * dx + dy * dy);
+      pd.moved = Math.max(pd.moved, d);
+      if (!pd.mode && d > 8) {
+        clearTimeout(pd.lp);
+        if (pd.reg === 'head' && !hideTill && !peekTill && state !== 'sleep') { pd.mode = 'stroke'; pd.rub = 0; }
+        else { pd.mode = 'drag'; startDrag(); }
+      }
+      var t = now(), mdx = e.clientX - pd.lx, mdy = e.clientY - pd.ly, mdt = Math.max(8, t - pd.lt);
+      if (pd.mode === 'drag') {
+        placeAt(pd.sx + dx, pd.sy + dy);
+        vel.x = vel.x * 0.5 + (mdx / mdt) * 0.5; vel.y = vel.y * 0.5 + (mdy / mdt) * 0.5;
+        var kk = MW / cssW; shoveAll(-mdx * kk * 0.4, -mdy * kk * 0.4);
+      } else if (pd.mode === 'stroke') {
+        pd.rub += Math.sqrt(mdx * mdx + mdy * mdy);
+        P.az += clamp(mdx * 0.002, -0.03, 0.03); spHairL.v += mdx * 0.05; spHairR.v += mdx * 0.05;
+        if (pd.rub > 55) { pd.rub = 0; patOnce(); }
+      }
+      pd.lx = e.clientX; pd.ly = e.clientY; pd.lt = t;
+    }
+    function onUp() {
+      if (!pd) return;
+      clearTimeout(pd.lp);
+      var p = pd; pd = null;
+      if (p.mode === 'drag') endDrag();
+      else if (!p.mode && now() - p.t < 500 && p.moved < 8) {
+        var t = now();
+        taps.push(t); taps = taps.filter(function (x) { return t - x < 2600; });
+        if (lastTap && t - lastTap.t < 320 && lastTap.reg === p.reg && !away && taps.length === 2 && state !== 'sleep') { lastTap = null; setReact('wink', 1600, 'wink', 1600); return; }
+        lastTap = { t: t, reg: p.reg };
+        pd0x = p.x; pd0y = p.y; doTap(p.reg);
+      }
+    }
+    function startDrag() {
+      held = true; facing = 1; root.classList.add('drag'); vel.x = vel.y = 0;
+      if (hideTill || peekTill) { hideTill = peekTill = 0; }
+      if (state === 'sleep') state = 'idle';
+      sayK('held', 1800, 0.6);
+    }
+    function endDrag() {
+      held = false; root.classList.remove('drag');
+      var sp = Math.sqrt(vel.x * vel.x + vel.y * vel.y);
+      if (sp > 0.55 && !reduced) { flying = true; impactV = 0; vel.x = clamp(vel.x, -2.6, 2.6); vel.y = clamp(vel.y, -2.6, 2.6); }
+      else settle();
+    }
+    function flyStep(dt) {
+      var ms = dt * 1000, r = rect(), x = r.left + vel.x * ms, y = r.top + vel.y * ms;
+      vel.y += 0.0032 * ms;
+      var maxX = window.innerWidth - cssW, maxY = window.innerHeight - cssH - 20;
+      if (x < 0) { x = 0; impactV = Math.max(impactV, Math.abs(vel.x)); vel.x = Math.abs(vel.x) * 0.55; shoveAll(-15, 0); }
+      if (x > maxX) { x = maxX; impactV = Math.max(impactV, Math.abs(vel.x)); vel.x = -Math.abs(vel.x) * 0.55; shoveAll(15, 0); }
+      if (y < 30) { y = 30; vel.y = Math.abs(vel.y) * 0.5; }
+      if (y > maxY) {
+        y = maxY; impactV = Math.max(impactV, Math.abs(vel.y));
+        if (Math.abs(vel.y) < 0.35) { vel.y = 0; vel.x *= 0.8; } else { vel.y = -Math.abs(vel.y) * 0.42; shoveAll(0, 20); }
+        vel.x *= 0.9;
+      }
+      root.style.left = x + 'px'; root.style.top = y + 'px'; root.style.right = 'auto'; root.style.bottom = 'auto';
+      if (y >= maxY - 0.5 && Math.abs(vel.y) < 0.05 && Math.abs(vel.x) < 0.05) { flying = false; land(); }
+    }
+    function land() {
+      if (impactV > 1.3) { setReact('dizzy', 3200, 'dizzy'); for (var i = 0; i < 3; i++) addFx('starO', 0, 0, { max: 3, s: i }); }
+      else setReact('happy', 1500, 'land', 1800);
+      settle();
+    }
+    function settle() { var r = rect(); placeAt(r.left, r.top); savePos(); bubbleSide(); }
+    function bubbleSide() { var r = rect(); root.classList.toggle('sl', r.left + r.width / 2 < window.innerWidth / 2); root.classList.toggle('sd', r.top < 150); }
+
+    /* ---------- منو ---------- */
+    var MENU = [
+      ['👋', 'سلام', function () { idleAct('wave'); say(greet(), 2600); meow(1.1); }],
+      ['💃', 'رقص', function () { idleAct('dance'); }],
+      ['🎵', 'آواز', function () { idleAct('sing'); }],
+      ['😉', 'چشمک', function () { setReact('wink', 1800, 'wink', 1800); }],
+      ['👀', 'کنجکاو', function () { idleAct('look'); }],
+      ['🙆', 'کش‌وقوس', function () { idleAct('stretch'); }],
+      ['🥊', 'مشت‌بازی', function () { idleAct('box'); }],
+      ['🐱', 'گربهٔ شانس', function () { idleAct('nekopaw'); }],
+      ['🧶', 'کاموا', function () { toggleYarn(); }],
+      ['👗', 'لباس', function () { changeOutfit(); }],
+      ['📖', 'کتاب بخون', function () { toggleBook(); }],
+      ['🍰', 'خوراکی بده', function () { feedSnack(); }],
+      ['💗', 'قلب', function () { idleAct('love'); }],
+      ['🚶', 'قدم بزن', function () { idleAct('walk'); }],
+      ['⤴', 'بپر', function () { idleAct('jump'); }],
+      ['🌀', 'بچرخ', function () { idleAct('spin'); }],
+      ['🤔', 'سرخاروندن', function () { idleAct('scratch'); }],
+      ['😴', 'بخواب', function () { state = 'sleep'; lastInput = now() - 30000; sayK('yawn', 1800); }],
+      ['🙈', 'قایم‌موشک', function () { goHide(); }],
+      ['🔍', 'اندازه', function () { sizeI = (sizeI + 1) % 3; LSset('nk2dSize', sizeI); var r = rect(); layout(); placeAt(r.left, r.top); savePos(); sayK('size', 1500); }],
+      [null, null, function () { soundOn = !soundOn; LSset('nk2dSound', soundOn); if (soundOn) meow(1); }],
+      ['👁', 'مخفی کن', function () { sayK('hide', 1800); setTimeout(function () { root.classList.add('off'); backBtn.classList.add('show'); LSset('nk2dOff', true); }, 1500); }]
+    ];
+    function openMenu() {
+      menu.innerHTML = '';
+      var h = document.createElement('div'); h.className = 'nk-h'; h.textContent = '❤ ' + fa(Math.max(0, aff)) + ' · ' + pick(L('menu')); menu.appendChild(h);
+      MENU.forEach(function (m) {
+        var b = document.createElement('button'); b.type = 'button';
+        var ic = m[0], lb = m[1];
+        if (ic === null) { ic = soundOn ? '🔊' : '🔇'; lb = soundOn ? 'صدا روشن' : 'بی‌صدا'; }
+        b.innerHTML = '<b>' + ic + '</b>' + lb;
+        b.addEventListener('click', function (ev) { ev.stopPropagation(); closeMenu(); m[2](); });
+        menu.appendChild(b);
+      });
+      menu.classList.add('show');
+      var r = rect(), mw = menu.offsetWidth, mh = menu.offsetHeight;
+      var x = clamp(r.left + r.width / 2 - mw / 2, 6, window.innerWidth - mw - 6);
+      var y = r.top > mh + 20 ? r.top - mh + 30 : Math.min(r.bottom - 10, window.innerHeight - mh - 6);
+      menu.style.left = x + 'px'; menu.style.top = Math.max(6, y) + 'px';
+      setReact('curious', 1200);
+    }
+    function closeMenu() { menu.classList.remove('show'); }
+    document.addEventListener('pointerdown', function (e) { if (menu.classList.contains('show') && !menu.contains(e.target) && !root.contains(e.target)) closeMenu(); }, true);
+    backBtn.addEventListener('click', function () { root.classList.remove('off'); backBtn.classList.remove('show'); LSset('nk2dOff', false); kick(); setReact('wave', 2400, 'unhide'); });
+    if (LSget('nk2dOff', false)) { root.classList.add('off'); backBtn.classList.add('show'); }
+    function greet() { var h = new Date().getHours(); return pick(L(h >= 5 && h < 11 ? 'hello_m' : h < 16 ? 'hello_d' : h < 21 ? 'hello_e' : 'hello_n')); }
+
+    /* ---------- رویدادها و شروع ---------- */
+    layout();
+    var saved = LSget('nk2dPos', null);
+    if (saved && saved.fx != null) placeAt(saved.fx * window.innerWidth - cssW / 2, saved.fy * window.innerHeight - cssH / 2);
+    root.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    root.addEventListener('contextmenu', function (e) { e.preventDefault(); openMenu(); });
+    var scrollTarget = scroller || window;
+    scrollTarget.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', function () { var r = rect(); layout(); placeAt(r.left, r.top); bubbleSide(); });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden) kick(); });
+    window.addEventListener('keydown', function () { lastInput = now(); });
+    function onImg() { ready++; if (ready === 4) { if (!setupGL()) gl = null; kick(); } }
+    imgBase.onload = onImg; imgPatch.onload = onImg; imgArms.onload = onImg; imgBack.onload = onImg; imgArms.src = ARMS_SRC;
+    imgBase.src = BASE_SRC; imgPatch.src = PATCH_SRC; imgBack.src = BACK_SRC;
+    bubbleSide(); updatePill();
+    setTimeout(function () { if (!root.classList.contains('off')) { idleAct('wave'); say(greet(), 3000); } }, 900);
+    kick();
+
+    window.__nekoForce = function (s, ms) {
+      forced = ''; react = '';
+      if (s === 'hide') { goHide(); return; }
+      if (s === 'away') { goAway(); return; }
+      if (s === 'peek') { remember(); startPeek(); return; }
+      if (s === 'back') { comeBack('back'); return; }
+      if (s === 'sleep') { state = 'sleep'; return; }
+      if (s === 'menu') { openMenu(); return; }
+      if (s === 'angry') { getAngry(); return; }
+      if (s === 'pat') { patOnce(); return; }
+      if (s === 'walk' || s === 'jump' || s === 'spin') { idleAct(s); return; }
+      if (s === 'dizzy') { setReact('dizzy', 3200, 'dizzy'); for (var i = 0; i < 3; i++) addFx('starO', 0, 0, { max: 3, s: i }); return; }
+      forced = s; forcedTill = now() + (ms || 6000);
+    };
+    window.__nekoState = function () { return curS; };
+    window.__nekoGL = function () { return !!gl; };
+    window.__nekoKill = function () {
+      if (raf) cancelAnimationFrame(raf); raf = 0;
+      scrollTarget.removeEventListener('scroll', onScroll);
+      [root, menu, backBtn, st].forEach(function (n) { if (n.parentNode) n.parentNode.removeChild(n); });
+      api._on = false;
+    };
+    return api;
+  }
+})();
+
+"""
+
+def _neko_script() -> str:
+    return "<script>\n" + _NEKO_JS + "</script>\n"
+
+def _ui_t_head():
+    _j = _ui_t_json_file()
+    out = ""
+    if _j and _j != "{}":
+        out += "<script>window.UI_T=" + _j + ";</script>\n"
+    out += _UT_JS_HELPER + "\n"
+    return out
+
+
+DEFAULT_GEMINI_KEYS = []
+
+_WEB_PROG_PHASES = (
+    ("بارگذاری موتور", "بارگذاری مدلها"),
+    ("لود نشد", "خطا"),
+    ("استخراج متن", "استخراج متن"),
+    ("متن استخراج شد", "استخراج متن"),
+    ("(PaddleOCR)", "استخراج متن"),
+    ("OCR]", "استخراج متن"),
+    ("ترجمه:", "ترجمه"),
+    ("فاز ۳", "ترجمه"),
+    ("ترجمه با", "ترجمه"),
+    ("پاکسازی متن", "پاکسازی"),
+    ("روش پاکسازی", "پاکسازی"),
+    ("پاکسازی:", "پاکسازی"),
+    ("ذخیرهٔ نهایی", "ذخیرهٔ نهایی"),
+    ("[✓] تمام شد", "تمام شد"),
+    ("لغو شد", "لغو شد"),
+    ("خطا:", "خطا"),
+    ("آماده شد", "رندر و ذخیره"),
+    ("OCR:", "استخراج متن"),
+    ("پدلِ رسمیِ اندروید", "استخراج متن"),
+    ("پدلِ اندروید", "استخراج متن"),
+)
+
+_WEB_PROG_COUNT_RES = (
+    (r"استخراج متن[:：]\s*(\d{1,4})\s*/\s*(\d{1,4})\s*صفحه",
+     "استخراج متن", "صفحه"),
+    (r"پاکسازی متن[:：]\s*(\d{1,4})\s*/\s*(\d{1,4})\s*صفحه",
+     "پاکسازی", "صفحه"),
+    (r"ترجمه[:：]\s*(\d{1,4})\s*/\s*(\d{1,4})\s*ناحیه",
+     "ترجمه", "ناحیه"),
+    (r"استریم[:：]\s*(\d{1,4})\s*/\s*(\d{1,4})\s*دیالوگ",
+     "ترجمه", "ناحیه"),
+)
+
+FONT_BUNDLES = [
+    ("normal", "Mikhak-Bold.ttf", "متن حباب‌ها", [
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Mikhak-Bold.ttf",
+    ]),
+    ("shout", "AFSANEH.ttf", "خشم، تهدید، دارک و ترسناک", [
+        "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/AFSANEH.ttf",
+    ]),
+]
+
+def _norm_instr(text: str) -> str:
+    t = (text or "").replace("\\n", "\n")
+    return re.sub(r"\s+", " ", t.strip())
+
+def is_custom_instruction(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    for d in _known_default_instruction_texts():
+        if d and _norm_instr(t) == _norm_instr(d):
+            return False
+    return True
+
+def _known_default_instruction_texts() -> list:
+    out = []
+    try:
+        from manga import PROMPT_PRESETS
+        out += [v for v in PROMPT_PRESETS.values() if isinstance(v, str)]
+    except Exception:
+        pass
+    try:
+        from manga import visible_prompt_presets as _vpp
+        out += [v for v in _vpp().values() if isinstance(v, str)]
+    except Exception:
+        pass
+    try:
+        from manga import PROMPT_PRESETS_LEGACY
+        out += [p for p in PROMPT_PRESETS_LEGACY if isinstance(p, str)]
+    except Exception:
+        pass
+    return out
+
+def normalize_api_base(url: str) -> str:
+    if not url:
+        return ""
+    u = str(url).strip().strip('"').strip("'").rstrip("/")
+    if not u:
+        return ""
+    if "://" not in u:
+        u = "https://" + u
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(u)
+        host = (p.hostname or "").lower()
+    except Exception:
+        return ""
+    if not host:
+        return ""
+    if "." not in host and host != "localhost" and not host.startswith("127."):
+        return ""
+    return u
+
+def _cli_ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+
+PROMPT_MODE_DEFAULT = "professional"
+
+PROMPT_MODE_LABELS = {
+    "professional": "حرفه‌ای — مخصوص Gemini Flash و Pro",
+    "lite": "سبک — مخصوص Flash Lite و سرویس‌های غیر Gemini",
+}
+
+_PROMPT_MODE_LEGACY_LABELS = {
+    "auto": "professional",
+    "خودکار (بر اساس سرویس و مدل)": "professional",
+    "حرفه‌ای — Flash و Pro": "professional",
+    "سبک — Flash Lite و غیرِ Gemini": "lite",
+}
+
+def sanitize_prompt_mode(v) -> str:
+    s = str(v or "").strip()
+    if s in ("professional", "lite"):
+        return s
+    if s in _PROMPT_MODE_LEGACY_LABELS:
+        return _PROMPT_MODE_LEGACY_LABELS[s]
+    for _k, _lab in PROMPT_MODE_LABELS.items():
+        if s == _lab:
+            return _k
+    return "professional"
+
+def resolve_prompt_preview(mode_v, provider_v, model_v, instr_v):
+    t = (instr_v or "").strip()
+    try:
+        from manga import strip_hidden_rules as _shr
+    except Exception:
+        _shr = None
+    if t and is_custom_instruction(t):
+        return _shr(t) if _shr else t
+    m = sanitize_prompt_mode(mode_v)
+    prov = (provider_v or "gemini").strip()
+    mdl = _model_str(model_v)
+    try:
+        from manga import resolve_prompt_mode as _rpm, PROMPT_PRESETS as _PP
+        resolved = _rpm(m, prov, mdl)
+        txt = _PP[resolved]
+    except Exception:
+        resolved, txt = "professional", ""
+    if _shr:
+        txt = _shr(txt)
+    return txt
+
+def ensure_dirs():
+    for d in (WORK_DIR, UPLOAD_DIR, OUT_DIR, FONT_DIR):
+        os.makedirs(d, exist_ok=True)
+
+def default_keys() -> str:
+    for name in KEY_ENV_ORDER:
+        v = os.environ.get(name, "").strip()
+        if v:
+            return v
+    return DEFAULT_GEMINI_KEYS
+
+def load_config() -> dict:
+    try:
+        with open(CFG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return {}
+    try:
+        p = str(cfg.get("provider") or "").strip().lower()
+        if p in PROVIDER_ALIASES:
+            cfg["provider"] = PROVIDER_ALIASES[p]
+    except Exception:
+        pass
+    return cfg
+
+def save_config(cfg: dict) -> None:
+    try:
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+CUSTOM_MODELS_PATH = os.path.join(WORK_DIR, "manga_models.json")
+
+def _web_host() -> bool:
+    return (os.environ.get("GITHUB_ACTIONS", "").strip() not in ("", "false")
+            or os.environ.get("MANGA_WEB", "").strip() == "1"
+            or os.environ.get("RAILWAY_STATIC_URL", "").strip() != ""
+            or os.environ.get("SPACE_ID", "").strip() != ""
+            or os.environ.get("HF_SPACE_ID", "").strip() != "")
+
+
+_REMOTE_BROWSER_SEEN = False
+_REMOTE_FLAG_LOCK = threading.Lock()
+
+
+def _remote_browser_seen() -> bool:
+    with _REMOTE_FLAG_LOCK:
+        return bool(_REMOTE_BROWSER_SEEN)
+
+
+def _mark_remote_browser() -> None:
+    global _REMOTE_BROWSER_SEEN
+    with _REMOTE_FLAG_LOCK:
+        _REMOTE_BROWSER_SEEN = True
+
+
+def _keys_disk_allowed() -> bool:
+    return (not _web_host()) and (not _remote_browser_seen())
+
+
+def _on_colab() -> bool:
+    try:
+        if os.environ.get("COLAB_RELEASE_TAG", "").strip():
+            return True
+    except Exception:
+        pass
+    try:
+        return "google.colab" in sys.modules
+    except Exception:
+        return False
+
+
+_OCR_LANG_ORDER = {"ja": 0, "ko": 1, "zh": 2, "en": 3}
+
+def _ocr_lang_norm(v) -> str:
+    try:
+        if isinstance(v, str):
+            _s = str(v or "").strip()
+            _s = _s.strip("[]").replace("'", "").replace('"', "")
+            parts = [p for p in re.split(r"[,\s]+", _s) if p]
+        elif isinstance(v, (list, tuple)):
+            parts = []
+            for x in (v or []):
+                parts += [p for p in re.split(r"[,\s]+", str(x or "").strip()) if p]
+        else:
+            parts = []
+        parts = [p.lower() for p in parts]
+        if "multi" in parts:
+            return "multi"
+        if len([p for p in parts if p in ("ja", "ko", "zh")]) >= 2:
+            return "multi"
+        keep = [p for p in parts if p in _OCR_LANG_ORDER]
+        if not keep:
+            return "en"
+        keep.sort(key=lambda p: _OCR_LANG_ORDER[p])
+        return " ".join(keep)
+    except Exception:
+        return "en"
+
+def _ocr_lang_ui_value(v):
+    s = _ocr_lang_norm(v)
+    if s == "multi":
+        return ["ja", "ko", "zh", "en"]
+    return s.split() if s else ["en"]
+
+
+def _web_file_ttl() -> int:
+    try:
+        _m = int(os.environ.get("MANGA_WEB_TTL_MIN", "120") or 120)
+    except Exception:
+        _m = 120
+    return max(15, min(1440, _m)) * 60
+
+
+_WEB_SEEN_PATH = os.path.join(WORK_DIR, "sessions", "web_last_seen.json")
+_WEB_LAST_SEEN: dict = {}
+_web_seen_lock = threading.Lock()
+_web_seen_flush_ts = 0.0
+
+
+def _web_seen_load() -> None:
+    global _WEB_LAST_SEEN
+    try:
+        with open(_WEB_SEEN_PATH, encoding="utf-8") as _fh:
+            _WEB_LAST_SEEN = json.load(_fh) or {}
+    except Exception:
+        _WEB_LAST_SEEN = {}
+
+
+def _web_touch(sid: str) -> None:
+    global _web_seen_flush_ts
+    sid = str(sid or "").strip()
+    if not sid or not _web_host():
+        return
+    now = time.time()
+    flush = False
+    with _web_seen_lock:
+        _WEB_LAST_SEEN[sid[:12]] = now
+        if now - _web_seen_flush_ts > 30:
+            _web_seen_flush_ts = now
+            flush = True
+    if flush:
+        try:
+            os.makedirs(os.path.dirname(_WEB_SEEN_PATH), exist_ok=True)
+            with _web_seen_lock:
+                with open(_WEB_SEEN_PATH, "w", encoding="utf-8") as _fh:
+                    json.dump(_WEB_LAST_SEEN, _fh)
+        except Exception:
+            pass
+
+
+def _web_last_seen_of(sid12: str) -> float:
+    with _web_seen_lock:
+        return float(_WEB_LAST_SEEN.get(str(sid12 or "")) or 0)
+
+def load_custom_models() -> list:
+    if _web_host() or _remote_browser_seen():
+        return []
+    try:
+        with open(CUSTOM_MODELS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            out = []
+            for it in data:
+                if not isinstance(it, dict):
+                    continue
+                name = str(it.get("name") or "").strip()
+                if not name:
+                    continue
+                out.append({
+                    "name": name,
+                    "api_base": str(it.get("api_base") or "").strip(),
+                    "api_key": str(it.get("api_key") or "").strip(),
+                    "model": str(it.get("model") or "").strip(),
+                })
+            return out
+    except Exception:
+        pass
+    return []
+
+def save_custom_models(models: list) -> bool:
+    if not _keys_disk_allowed():
+        return False
+    try:
+        with open(CUSTOM_MODELS_PATH, "w", encoding="utf-8") as f:
+            json.dump(models, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+def purge_web_secrets(log=print) -> None:
+    if not _web_host() and not _remote_browser_seen():
+        return
+    import glob as _glob
+    victims = [CUSTOM_MODELS_PATH, HIST_PATH]
+    victims += _glob.glob(os.path.join(WORK_DIR, "manga_backup_*.json"))
+    if _web_host():
+        victims.insert(0, CFG_PATH)
+    for p in victims:
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+                try:
+                    log(f"[🛡] فایلِ حساس از دیسک پاک شد: "
+                        f"{os.path.basename(p)}")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    if not _web_host():
+        try:
+            _c = load_config()
+            if str(_c.get("gemini_keys") or "").strip():
+                _c["gemini_keys"] = ""
+                save_config(_c)
+        except Exception:
+            pass
+
+def _cm_names(models: list) -> list:
+    out = []
+    for m in (models or []):
+        nm = str(m.get("name") or "").strip()
+        if nm and nm not in out:
+            out.append(nm)
+    return out
+
+def _cm_mask_key(k) -> str:
+    k = str(k or "").strip()
+    if not k:
+        return ""
+    if len(k) <= 10:
+        return k[:2] + "…" + k[-2:]
+    return k[:6] + "…" + k[-4:]
+
+def _cm_info_html(models: list, name: str) -> str:
+    nm = str(name or "").strip()
+    m = next((x for x in (models or [])
+              if str(x.get("name") or "").strip() == nm), None)
+    if not m:
+        return ""
+    esc = (lambda s: str(s or "").replace("&", "&amp;")
+           .replace("<", "&lt;").replace(">", "&gt;"))
+    base = str(m.get("api_base") or "").strip()
+    mdl = str(m.get("model") or "").strip()
+    key = _cm_mask_key(m.get("api_key"))
+    parts = [f"مدلِ ذخیره‌شدهٔ «{esc(nm)}»",
+             "لینک: " + (f"<code>{esc(base)}</code>" if base
+                         else "Gemini رسمی (بدونِ دامنهٔ سفارشی)")]
+    if mdl:
+        parts.append("مدلِ هوش: " + f"<code>{esc(mdl)}</code>")
+    if key:
+        parts.append(f"کلید: <code>{esc(key)}</code>")
+    return "<div class='hint'>" + " — ".join(parts) + "</div>"
+
+def _aistudio_ok() -> bool:
+    try:
+        import java
+        return False
+    except Exception:
+        pass
+    try:
+        import platform as _plat
+        if sys.maxsize <= 2 ** 32:
+            return False
+        _system = (_plat.system() or "").lower()
+        _machine = (_plat.machine() or "").lower()
+        if _system == "windows":
+            return _machine in ("amd64", "x86_64", "x64")
+        if _system == "linux" or not _system:
+            return _machine in ("x86_64", "amd64", "aarch64", "arm64")
+        return False
+    except Exception:
+        return False
+
+if _aistudio_ok():
+    PROVIDERS.insert(1, "aistudio")
+
+def _ai_choices(models: list) -> list:
+    names = [n for n in _cm_names(models)
+             if n not in ("auto", "gemini", "custom", "aistudio")]
+    out = (["auto"] if names else []) + ["gemini"]
+    if _aistudio_ok():
+        out.append("aistudio")
+    out.extend(names)
+    out.append("custom")
+    return out
+
+def _model_str(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, (list, tuple, set)):
+        items = [str(x or "").strip() for x in v]
+    else:
+        s = str(v or "").strip()
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                import json as _js
+                _p = _js.loads(s)
+                if isinstance(_p, list):
+                    items = [str(x or "").strip() for x in _p]
+                else:
+                    items = [s]
+            except Exception:
+                items = [s]
+        else:
+            items = [s]
+    out = []
+    for m in items:
+        for piece in str(m).replace(";", ",").split(","):
+            piece = piece.strip().strip('"').strip("'")
+            if piece and piece not in out:
+                out.append(piece)
+    return ",".join(out)
+
+def _gemini_offline_models() -> list:
+    try:
+        from manga import gemini_offline_models as _g
+        _lst = _g()
+        if _lst:
+            return list(_lst)
+    except Exception:
+        pass
+    return [
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+    ]
+
+def _gemini_default_models_str() -> str:
+    return ",".join(_gemini_offline_models())
+
+def _models_join(models) -> str:
+    try:
+        from manga import join_model_list as _j
+        return _j(list(models or []))
+    except Exception:
+        return ",".join(str(m or "").strip() for m in (models or [])
+                        if str(m or "").strip())
+
+def resolve_ai_named(models: list, pick: str, api_keys: str = "",
+                     model_id: str = ""):
+    pick = str(pick or "").strip()
+    if not pick or pick in ("auto", "gemini", "custom"):
+        return None
+    for m in (models or []):
+        if str(m.get("name") or "").strip() == pick:
+            base = str(m.get("api_base") or "").strip()
+            return ("custom" if base else "gemini",
+                    base,
+                    str(m.get("api_key") or "").strip() or (api_keys or ""),
+                    str(m.get("model") or "").strip() or (model_id or ""))
+    return None
+
+def resolve_ai_auto(models: list, api_keys: str = "", model_id: str = "",
+                    probe=None):
+    models = [m for m in (models or [])
+              if isinstance(m, dict) and str(m.get("name") or "").strip()]
+    cands = [("gemini", "Gemini", "", str(api_keys or ""),
+              str(model_id or ""))]
+    for m in models:
+        cands.append(("custom",
+                      str(m.get("name") or "").strip(),
+                      str(m.get("api_base") or "").strip(),
+                      str(m.get("api_key") or "").strip(),
+                      str(m.get("model") or "").strip()))
+    lines = ["🤖 حالتِ auto — بررسیِ دسترسیِ مدلها…"]
+    if probe is None:
+        try:
+            from manga import test_api_keys as probe
+        except Exception as e:
+            lines.append(f"⚠ موتور برایِ تستِ دسترسی بارگذاری نشد "
+                         f"({str(e)[:120]}) — «gemini» انتخاب شد.")
+            return ("gemini", "", str(api_keys or ""),
+                    str(model_id or ""), lines, [])
+    for _ci, (prov, label, base, key, mdl) in enumerate(cands):
+        try:
+            res = probe(key, prov, base, model=mdl)
+            ok = any(isinstance(r, dict) and r.get("ok") for r in (res or []))
+            err = "; ".join(str(r.get("error") or "") for r in (res or [])
+                            if isinstance(r, dict) and not r.get("ok"))[:160]
+        except Exception as e:
+            ok, err = False, str(e)[:160]
+        if ok:
+            lines.append(f"🤖 auto: «{label}» در دسترس است → انتخاب شد.")
+            if prov == "gemini" and not str(mdl or "").strip():
+                mdl = _gemini_default_models_str()
+            rest = cands[_ci + 1:]
+            return (prov, base, key, mdl, lines, rest)
+        lines.append(f"🤖 auto: «{label}» در دسترس نیست"
+                     + (f" ({err})" if err else "") + " → بعدی…")
+    lines.append("❌ auto: هیچ‌کدام از مدلها در دسترس نبودند.")
+    return ("", "", "", "", lines, [])
+
+def _server_has_gpu() -> bool:
+    _cache = globals().get("_SERVER_GPU_CACHE")
+    if _cache is not None:
+        return _cache
+    ok = False
+    try:
+        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True,
+                           timeout=8)
+        ok = r.returncode == 0 and b"GPU" in (r.stdout or b"")
+    except Exception:
+        ok = False
+    if not ok and sys.platform == "win32":
+        try:
+            import onnxruntime as _ort
+            ok = "DmlExecutionProvider" in _ort.get_available_providers()
+        except Exception:
+            ok = False
+    globals()["_SERVER_GPU_CACHE"] = ok
+    return ok
+
+def _server_gpu_label() -> str:
+    _cache = globals().get("_SERVER_GPU_NAME_CACHE")
+    if _cache is not None:
+        return _cache
+    name = ""
+    try:
+        r = subprocess.run(["nvidia-smi", "-L"], capture_output=True,
+                           timeout=8)
+        if r.returncode == 0:
+            _lines = [ln.strip() for ln in
+                      (r.stdout or b"").decode("utf-8", "ignore").splitlines()
+                      if ln.strip()]
+            if _lines:
+                _m = re.search(r"GPU\s*\d+\s*:\s*(.+?)\s*\(UUID", _lines[0])
+                name = (_m.group(1).strip() if _m else _lines[0][:48])
+    except Exception:
+        name = ""
+    if not name and sys.platform == "win32":
+        try:
+            import onnxruntime as _ort
+            if "DmlExecutionProvider" in _ort.get_available_providers():
+                name = "DirectML"
+        except Exception:
+            pass
+    globals()["_SERVER_GPU_NAME_CACHE"] = name
+    return name
+
+DEFAULT_FONT_URL = "https://github.com/mohamd1382t-debug/hmh/raw/refs/heads/main/Mikhak-Bold.ttf"
+
+def find_font() -> str:
+    _p = os.path.join(FONT_DIR, "Mikhak-Bold.ttf")
+    if not (os.path.isfile(_p) and os.path.getsize(_p) > 20_000):
+        os.makedirs(FONT_DIR, exist_ok=True)
+        _download(DEFAULT_FONT_URL, _p)
+    if os.path.isfile(_p) and os.path.getsize(_p) > 20_000:
+        return _p
+    return ""
+
+def _download(url: str, dst: str) -> bool:
+    try:
+        import urllib.request
+        if "github.com/" in url and "/blob/" in url:
+            url = url.replace("/blob/", "/raw/", 1)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as f:
+            shutil.copyfileobj(r, f)
+        return os.path.getsize(dst) > 20_000
+    except Exception:
+        try:
+            os.remove(dst)
+        except Exception:
+            pass
+        return False
+
+def download_fonts(log=print) -> int:
+    os.makedirs(FONT_DIR, exist_ok=True)
+    todo = []
+    for slot, fname, desc, urls in FONT_BUNDLES:
+        dst = os.path.join(FONT_DIR, fname)
+        if os.path.isfile(dst) and os.path.getsize(dst) > 20_000:
+            continue
+        todo.append((fname, desc, urls, dst))
+    if not todo:
+        return 0
+    n = 0
+    if len(todo) > 2:
+        import concurrent.futures as _cf
+        def _one(item):
+            fname, desc, urls, dst = item
+            log(f"  ⬇ {fname} ({desc}) ...")
+            ok = False
+            for url in urls:
+                if _download(url, dst):
+                    ok = True
+                    break
+            return fname, ok
+        with _cf.ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
+            for fname, ok in ex.map(_one, todo):
+                if ok:
+                    n += 1
+                    log(f"  ✔ {fname}")
+                else:
+                    log(f"  ✖ {fname} ناموفق — بعداً خودتان در fonts/ بگذارید")
+        return n
+    for fname, desc, urls, dst in todo:
+        log(f"  ⬇ {fname} ({desc}) ...")
+        ok = False
+        for url in urls:
+            if _download(url, dst):
+                ok = True
+                break
+        if ok:
+            n += 1
+            log(f"  ✔ {fname}")
+        else:
+            log(f"  ✖ {fname} ناموفق — بعداً خودتان در fonts/ بگذارید")
+    return n
+
+GITHUB_RAW_BASE = ("https://raw.githubusercontent.com/"
+                   "mohamd1382t-debug/mm/main/")
+UPDATE_FILES = ("manga.py", "manga_app.py", "Manga.bat", "manga.sh")
+UPDATE_INTERVAL_S = 30 * 60
+UPD_DIR = os.path.join(WORK_DIR, "updates")
+
+def _read_ver_from_src(src: str) -> str:
+    m = re.search(r'APP_VER\s*=\s*"([^"]+)"', src or "")
+    return m.group(1) if m else "0"
+
+def _cmp_ver(a: str, b: str) -> int:
+    try:
+        pa = [int(x) for x in str(a).split(".")]
+        pb = [int(x) for x in str(b).split(".")]
+    except Exception:
+        return 0
+    while len(pa) < len(pb):
+        pa.append(0)
+    while len(pb) < len(pa):
+        pb.append(0)
+    return (pa > pb) - (pa < pb)
+
+def _local_file_ver(name: str) -> str:
+    try:
+        with open(os.path.join(HERE, name), encoding="utf-8") as f:
+            return _read_ver_from_src(f.read(8192))
+    except Exception:
+        return "0"
+
+def _http_get(url: str, timeout: float = 30.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def _remote_app_ver(log=print) -> str:
+    try:
+        txt = _http_get(GITHUB_RAW_BASE + "VERSION?cb="
+                        + str(int(time.time() // 300)), timeout=12).decode("utf-8", "ignore")
+        m = re.search(r"versionName\s*=\s*([0-9][0-9.]*)", txt or "")
+        if m:
+            return m.group(1).strip()
+    except Exception as e:
+        log(f"[!] چک نسخهٔ remote ناموفق: {str(e)[:80]}")
+    return ""
+
+def _local_app_ver() -> str:
+    try:
+        vp = os.path.join(HERE, "VERSION")
+        if os.path.isfile(vp):
+            with open(vp, encoding="utf-8") as f:
+                m = re.search(r"versionName\s*=\s*([0-9][0-9.]*)", f.read(2048) or "")
+                if m:
+                    return m.group(1).strip()
+    except Exception:
+        pass
+    return _local_file_ver("manga_app.py")
+
+def _remote_section_names(log=print):
+    try:
+        txt = _http_get(GITHUB_RAW_BASE + "manga_sections/MANIFEST?cb="
+                        + str(int(time.time() // 300)),
+                        timeout=12).decode("utf-8", "ignore")
+        return [ln.strip() for ln in txt.split("\n")
+                if ln.strip() and not ln.strip().startswith("#")
+                and ln.strip().endswith(".py")]
+    except Exception as e:
+        log(f"[!] گرفتنِ MANIFEST ناموفق: {str(e)[:80]}")
+        return None
+
+def _stage_update_file(name: str, log=print) -> dict:
+    info = {"local": "", "remote": "", "newer": False}
+    try:
+        src = _http_get(GITHUB_RAW_BASE + name + "?cb="
+                        + str(int(time.time() // 300)), timeout=60).decode("utf-8", "ignore")
+        info["remote"] = _read_ver_from_src(src[:8192])
+        info["local"] = _local_file_ver(name)
+        staged = os.path.join(UPD_DIR, name + ".staged")
+        os.makedirs(os.path.dirname(staged) or UPD_DIR, exist_ok=True)
+        with open(staged, "w", encoding="utf-8") as f:
+            f.write(src)
+        info["newer"] = True
+    except Exception as e:
+        info["error"] = str(e)[:120]
+    return info
+
+def check_updates(force: bool = False, log=print) -> dict:
+    try:
+        last = float(load_config().get("last_update_check", 0) or 0)
+    except Exception:
+        last = 0.0
+    now = time.time()
+    if not force and last and (now - last) < UPDATE_INTERVAL_S:
+        return {"checked": False}
+
+    rep: dict = {"checked": True, "update_available": False, "files": {}}
+    remote_ver = _remote_app_ver(log=log)
+    local_ver = _local_app_ver()
+    newer_global = bool(remote_ver and _cmp_ver(remote_ver, local_ver) > 0)
+
+    if newer_global:
+        files = list(UPDATE_FILES)
+        sections = _remote_section_names(log=log)
+        if sections:
+            files += [f"manga_sections/{s}" for s in sections]
+        log(f"🔄 آپدیت جدید پیدا شد: v{local_ver} → v{remote_ver} — در حال گرفتن…")
+        results: dict = {}
+        threads = []
+
+        def _worker(n):
+            results[n] = _stage_update_file(n, log=log)
+
+        for name in files:
+            th = threading.Thread(target=_worker, args=(name,), daemon=True)
+            th.start()
+            threads.append(th)
+        for th in threads:
+            th.join(timeout=180)
+        for name in files:
+            info = results.get(name) or {"local": "", "remote": remote_ver,
+                                         "newer": False, "error": "timeout"}
+            rep["files"][name] = info
+            if info.get("newer"):
+                rep["update_available"] = True
+    else:
+        for name in UPDATE_FILES:
+            rep["files"][name] = {"local": _local_file_ver(name),
+                                  "remote": local_ver, "newer": False}
+        log("✔ برنامه به‌روز است.")
+    try:
+        cfg = load_config()
+        cfg["last_update_check"] = now
+        save_config(cfg)
+    except Exception:
+        pass
+    return rep
+
+def apply_updates(report: Optional[dict] = None, log=print) -> list:
+
+    installed = []
+    rep = report if (report and report.get("checked")) else check_updates(force=True, log=log)
+    gver = _local_app_ver()
+    for name, info in (rep.get("files") or {}).items():
+        staged = os.path.join(UPD_DIR, name + ".staged")
+        if not (info.get("newer") and os.path.isfile(staged)):
+            continue
+        try:
+            dst = os.path.join(HERE, name)
+            os.makedirs(os.path.dirname(dst) or HERE, exist_ok=True)
+            bak = dst + ".bak"
+            if os.path.isfile(dst):
+                shutil.copyfile(dst, bak)
+            os.replace(staged, dst)
+            v = info.get("remote") or gver
+            installed.append(f"{name} → v{v}")
+            log(f"✔ نصب شد: {name} v{v} (بکاپ: {os.path.basename(bak)})")
+        except Exception as e:
+            log(f"✖ نصب {name} ناموفق: {e}")
+
+    sec_dir = os.path.join(HERE, "manga_sections")
+    keep = {os.path.basename(n) for n in (rep.get("files") or {})
+            if n.startswith("manga_sections/")}
+    if keep and os.path.isdir(sec_dir):
+        for n in os.listdir(sec_dir):
+            if n.endswith(".py") and n[:1].isdigit() and n not in keep:
+                try:
+                    os.remove(os.path.join(sec_dir, n))
+                    log(f"🧹 بخشِ زامبیِ آپدیتِ قبلی حذف شد: {n}")
+                except Exception:
+                    pass
+
+    if installed:
+        log("🔁 برای فعال‌شدن کامل، برنامه را ببندید و دوباره باز کنید.")
+    return installed
+
+def auto_update_on_start(log=print) -> None:
+
+    def _worker():
+        while True:
+            try:
+                rep = check_updates(force=False, log=log)
+                if rep.get("update_available"):
+                    apply_updates(rep, log=log)
+            except Exception:
+                pass
+            time.sleep(UPDATE_INTERVAL_S)
+
+    try:
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+    except Exception:
+        pass
+
+def human_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+def smart_output_base(input_path: str) -> str:
+    
+    raw = (input_path or "").strip()
+    if not raw:
+        return "chapter_fa"
+
+    _rg = re.match(r"^(https?://\S+?)\s*[<>]\s*(https?://\S+)$", raw)
+    if _rg:
+        _b1 = smart_output_base(_rg.group(1))
+        _b1 = re.sub(r"_fa$", "", _b1)
+        _last = _rg.group(2).split("?")[0].rstrip("/").split("/")[-1] or ""
+        _m2 = re.search(r"(\d+)", _last)
+        if _m2:
+            return _b1 + "-" + _m2.group(1) + "_fa"
+
+    raw = re.split(r"[,\n\r\t]+", raw)[0].strip()
+    is_url = raw.lower().startswith(("http://", "https://"))
+    if is_url:
+        from urllib.parse import urlparse, unquote
+        path_u = unquote(urlparse(raw).path).strip("/")
+        parts = [p for p in path_u.split("/") if p and p != "*"]
+        base = "chapter"
+        if parts:
+            
+            while parts and (
+                parts[-1].startswith("*")
+                or re.search(r"(?i)\.(jpe?g|png|webp|gif|bmp)(\?.*)?$", parts[-1])
+                or re.fullmatch(r"\d+", parts[-1] or "")
+            ):
+                
+                if re.fullmatch(r"\d+", parts[-1] or ""):
+                    parts.pop()
+                    break
+                parts.pop()
+                if not parts:
+                    break
+            slug = parts[-1] if parts else "chapter"
+            
+            m = re.search(
+                r"(?i)(?:^|-)(chapter[-_]?\d+|ch[-_]?\d+|ep[-_]?\d+)$",
+                slug,
+            )
+            if m:
+                
+                series = parts[-2] if len(parts) >= 2 else ""
+                ch = m.group(1)
+                base = f"{series}-{ch}" if series else ch
+            elif re.search(r"(?i)chapter[-_]?\d+", slug):
+                base = slug
+            elif any(re.search(r"(?i)^chapter[-_]?\d+$", p) for p in parts):
+                for p in parts:
+                    if re.search(r"(?i)^chapter[-_]?\d+$", p):
+                        series = parts[parts.index(p) - 1] if parts.index(p) > 0 else ""
+                        base = f"{series}-{p}" if series else p
+                        break
+            elif "chapter" in [p.lower() for p in parts]:
+                low_parts = [p.lower() for p in parts]
+                try:
+                    idx = low_parts.index("chapter")
+                    name = parts[idx - 1] if idx > 0 else "chapter"
+                    num = parts[idx + 1] if idx + 1 < len(parts) else ""
+                    num = re.sub(r"[^\w\-]", "", num.split("?")[0])
+                    base = f"{name}-{num}" if num else name
+                except ValueError:
+                    base = slug
+            else:
+                base = slug if slug else "chapter"
+        base = re.sub(r"\*+", "", base)
+        base = re.sub(r"(?i)\.(jpe?g|png|webp|gif|bmp)$", "", base)
+        base = re.sub(r"[^\w\-.]+", "-", base)
+        base = re.sub(r"-{2,}", "-", base).strip("-._") or "chapter"
+    else:
+        path_only = raw.rstrip("/\\")
+        base = os.path.splitext(os.path.basename(path_only))[0] or "output"
+        base = re.sub(r"\*+", "", base)
+        base = re.sub(r"[^\w\-.]+", "-", base).strip("-._") or "output"
+    if not base.lower().endswith("_fa"):
+        base = base + "_fa"
+    return base
+
+def _stage_data_urls(src_text: str, dest_dir: str) -> str:
+    raw = str(src_text or "")
+    try:
+        import base64 as _b64
+        lines = [x.strip() for x in re.split(r"[\n\r]+", raw)]
+        if not any(x.lower().startswith("data:image/") for x in lines):
+            return raw
+        os.makedirs(dest_dir, exist_ok=True)
+        out, n = [], 0
+        for ln in lines:
+            if not ln:
+                continue
+            if not ln.lower().startswith("data:image/"):
+                out.append(ln)
+                continue
+            head, _, b64 = ln.partition(",")
+            try:
+                content = _b64.b64decode(b64)
+            except Exception:
+                content = b""
+            if not content:
+                continue
+            ext = ".jpg"
+            m = re.search(r"data:image/(jpe?g|png|webp|bmp)",
+                          head.lower())
+            if m:
+                ext = "." + ("jpg" if m.group(1) in ("jpg", "jpeg")
+                             else m.group(1))
+            n += 1
+            fp = os.path.join(dest_dir, "page_%03d%s" % (n, ext))
+            with open(fp, "wb") as f:
+                f.write(content)
+            out.append(fp)
+        return "\n".join(out)
+    except Exception:
+        return raw
+
+_ASK_ANSWER = {}
+
+def _cache_dir_for(output_path) -> str:
+    _p = str(output_path or "")
+    root, ext = os.path.splitext(_p)
+    if ext.lower() in (".pdf", ".zip", ".html", ".psd",
+                       ".webp", ".png", ".jpg", ".jpeg"):
+        return root + ".cache"
+    return _p + ".cache"
+
+def _trans_sig_of(provider, model, api_base, prompt_mode,
+                  instruction, fake, temperature, top_p,
+                  deep_thinking=True, safety_settings=False,
+                  max_tokens=None, brief=False, glossary_sig="") -> str:
+    import hashlib as _hl
+
+    def _ms(v) -> str:
+        if v is None:
+            return ""
+        if isinstance(v, (list, tuple, set)):
+            items = [str(x or "").strip() for x in v]
+        else:
+            items = [str(v or "").strip()]
+        out = []
+        for m0 in items:
+            for piece in m0.replace(";", ",").split(","):
+                piece = piece.strip().strip('"').strip("'")
+                if piece and piece not in out:
+                    out.append(piece)
+        return ",".join(out)
+
+    try:
+        prov = str(provider or "").strip().lower()
+        mdl = _ms(model)
+        ab = (str(api_base or "").strip().lower()
+              if prov == "custom" else "")
+        pm = str(prompt_mode or "professional").strip().lower() or "professional"
+        instr = str(instruction or "").strip()
+        if instr and not is_custom_instruction(instr):
+            instr = ""
+        try:
+            _mt = ("mt%d" % int(max_tokens)) if max_tokens else "mt-"
+        except Exception:
+            _mt = "mt-"
+        parts = [
+            "t2", prov, mdl, ab, pm,
+            (_hl.sha256(instr.encode("utf-8", "ignore")).hexdigest()[:12]
+             if instr else "-"),
+            "fake" if fake else "real",
+            "%.2f" % float(temperature if temperature is not None else 0.7),
+            "%.2f" % float(top_p if top_p is not None else 0.9),
+            "think" if deep_thinking else "nothink",
+            "sbn" if safety_settings else "nosbn",
+            _mt,
+            "brf" if brief else "nbrf",
+            (str(glossary_sig).strip() or "-"),
+        ]
+        return _hl.sha256("|".join(parts).encode("utf-8", "ignore")).hexdigest()[:16]
+    except Exception:
+        return ""
+
+def _glossary_text_sig(txt) -> str:
+    try:
+        items = {}
+        for ln in str(txt or "").splitlines():
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            for sep in ("=", ":", "\t"):
+                if sep in ln:
+                    k, v = ln.split(sep, 1)
+                    k, v = k.strip(), v.strip()
+                    if k and v:
+                        items[k] = v
+                    break
+        if not items:
+            return ""
+        import hashlib as _hl
+        _j = "\n".join(f"{k}={v}" for k, v in sorted(items.items()))
+        return _hl.sha256(_j.encode("utf-8", "ignore")).hexdigest()[:10]
+    except Exception:
+        return ""
+
+def append_history(entry: dict) -> None:
+    try:
+        with open(HIST_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+def has_display() -> bool:
+    if os.name == "nt" or sys.platform == "darwin":
+        return True
+    return bool(os.environ.get("DISPLAY"))
+
+def manga_py_ok() -> bool:
+    
+    try:
+        with open(MANGA_PY, encoding="utf-8") as f:
+            head = f.read()
+    except Exception:
+        return False
+    return ("def run_desktop" not in head) and ("def run_web" not in head)
+
+MANGA_MIXED_MSG = (
+    "❌ فایل manga.py کنار برنامه، فایل «مترجم» نیست — کد خود برنامه داخلش ذخیره شده\\n"
+    "(احتمالاً manga_app.py را با نام manga.py ذخیره کرده‌اید).\\n"
+    "فایل manga.py اصلی (مترجم) را کنار manga_app.py بگذارید و دوباره اجرا کنید."
+)
+
+def run_cli_interactive():
+    
+    print(f"\n══════════ {APP_NAME} v{APP_VER} — CLI ══════════\n")
+    if not manga_py_ok():
+        print(MANGA_MIXED_MSG)
+        return
+
+    cfg = load_config()
+    src = input("📄 مسیر فایل/پوشه یا URL ورودی: ").strip().strip('"')
+    if not src:
+        print("❌ ورودی خالی است.")
+        return
+    if not os.path.exists(src) and not src.lower().startswith(("http://", "https://")):
+        print(f"❌ مسیر پیدا نشد: {src}")
+        return
+
+    print("\nقالب خروجی:  1) PDF   2) ZIP   3) HTML   4) PSD")
+    f = input("انتخاب [1-4] (پیش‌فرض 1): ").strip() or "1"
+    ext = {"1": ".pdf", "2": ".zip", "3": ".html", "4": ".psd",
+           "5": ".psd"}.get(f, ".pdf")
+
+    print("\nارائه‌دهندهٔ AI را انتخاب کنید:")
+    _ais_menu_ok = False
+    try:
+        from manga import aistudio_supported
+        _ais_menu_ok = bool(aistudio_supported())
+    except Exception:
+        _ais_menu_ok = False
+    prov_menu = [
+        ("gemini", "Google Gemini - رایگان با سهمیه"),
+        ("custom", "سرویس دلخواه — ۴ فرمت: OpenAI / Responses / Anthropic / Google (دامنه + توکن + مدل)"),
+    ]
+    if _ais_menu_ok:
+        prov_menu.insert(1, ("aistudio", "AI Studio بدون کلید API — با کوکی مرورگر + waasolver خودکار"))
+    for i, (pid, desc) in enumerate(prov_menu, 1):
+        print(f"  {i}) {pid:12} ({desc})")
+    pc = input("انتخاب [پیش‌فرض 1]: ").strip() or "1"
+    try:
+        provider = prov_menu[int(pc) - 1][0]
+    except (ValueError, IndexError):
+        provider = "gemini"
+    if provider == "aistudio":
+        keys = input("کوکی AI Studio (base64 از افزونه، یا هدر خام — خالی = saved): ").strip() \
+            or cfg.get("aistudio_cookie") or ""
+        if not keys:
+            print("❌ کوکی AI Studio لازم است — از افزونهٔ مرورگر خروجی base64 را بگیر.")
+            return
+    else:
+        keys = input("کلید API (خالی = env/config): ").strip() \
+            or cfg.get("api_keys") or default_keys()
+    model = input(f"مدل [{cfg.get('model', '') or 'پیش‌فرض'}]: ").strip() \
+        or cfg.get("model", "")
+    api_base_v = ""
+    if provider == "custom":
+        print("── سرویس دلخواه (۴ فرمت: OpenAI / Responses / Anthropic / Google) ──")
+        api_base_v = str(cfg.get("api_base", "") or "")
+        for _try in range(3):
+            hint = f" [Enter = همان {api_base_v}]" if api_base_v else " [خالی = انصراف]"
+            raw = _cli_ask("دامنهٔ API (مثال: https://api.example.com/v1)" + hint + ": ")
+            if not raw and api_base_v:
+                break
+            if not raw:
+                print("  ✗ provider «custom» بدون دامنهٔ API کار نمی‌کند — دوباره وارد کن.")
+                continue
+            _ab = normalize_api_base(raw)
+            if not _ab:
+                print("  ✗ آدرس معتبر نیست — مثل https://api.example.com/v1 بنویس "
+                      "(https:// خودکار اضافه می‌شود).")
+                continue
+            api_base_v = _ab
+            break
+        if not api_base_v:
+            print("❌ انصراف — دامنهٔ API داده نشد. provider دیگری انتخاب کن یا دوباره اجرا کن.")
+            return
+        if not model:
+            for _try in range(3):
+                model = _cli_ask("نام مدل (مثال: gpt-4o-mini) [اجباری]: ")
+                if model:
+                    break
+                print("  ✗ مدل نمی‌تواند خالی باشد — مثال: gpt-4o-mini")
+            if not model:
+                print("❌ انصراف — نام مدل داده نشد.")
+                return
+        print(f"  ✔ دامنه: {api_base_v} | مدل: {model}")
+
+    font_v = find_font()
+    if not font_v or not os.path.isfile(font_v):
+        print("❌ فونت فارسی پیدا نشد — fonts/ را آماده کنید.")
+        return
+
+    base = smart_output_base(src)
+    out_v = os.path.join(OUT_DIR, base + ext)
+    os.makedirs(OUT_DIR, exist_ok=True)
+
+    cmd = [sys.executable, MANGA_PY, "-i", src, "-o", out_v, "--font", font_v,
+           "--provider", provider,
+           "--workers", str(int(cfg.get("workers", 2))),
+           "--bubbles-per-request", str(int(cfg.get("bubbles", 6))),
+           "--api-timeout", str(int(cfg.get("timeout", 40))),
+           "--quality", str(int(cfg.get("quality", 92))),
+           "--batch-workers", str(int(cfg.get("batch_workers", 3))),
+           "--max-retries", str(int(cfg.get("max_retries", 8))),
+           "--request-delay", str(float(cfg.get("request_delay", 0))),
+           "--temperature", str(float(cfg.get("temperature", 0.7))),
+           "--top-p", str(float(cfg.get("top_p", 0.9))),
+           "--reading-order", str(cfg.get("reading_order", "rtl"))]
+    if provider == "aistudio":
+        cmd += ["--api-key", str(keys or "")]
+    else:
+        klist = [k.strip() for k in (keys or "").replace(";", ",").split(",") if k.strip()]
+        if klist:
+            cmd += ["--api-key", ",".join(klist)]
+    if model:
+        cmd += ["--model", model]
+    if provider == "custom" and api_base_v:
+        cmd += ["--api-base", api_base_v]
+    cmd += ["--clean-method", str(cfg.get("clean_method") or "lama-manga")]
+    _dv_cli = str(cfg.get("device") or "auto").strip().lower()
+    if _dv_cli not in ("auto", "cpu", "gpu"):
+        _dv_cli = "auto"
+    if _dv_cli != "auto":
+        cmd += ["--device", _dv_cli]
+
+    print("\n▶ " + " ".join(cmd) + "\n")
+    proc = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", bufsize=1)
+    t0 = time.time()
+    for line in proc.stdout:
+        print(line.rstrip())
+    proc.wait()
+    dur_s = f"{int((time.time()-t0)//60)}:{int((time.time()-t0)%60):02d}"
+    if proc.returncode != 0:
+        print(f"\n❌ خطا — کد خروج {proc.returncode}")
+    else:
+        print(f"\n✅ تمام شد ({dur_s}) — خروجی: {out_v}")
+
+def run_cli(argv):
+    if not argv:
+        run_cli_interactive()
+        return
+    if not manga_py_ok():
+        print(MANGA_MIXED_MSG)
+        sys.exit(1)
+    sys.argv = [MANGA_PY] + list(argv)
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("manga_cli", MANGA_PY)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["manga_cli"] = mod
+    spec.loader.exec_module(mod)
+    if hasattr(mod, "main"):
+        mod.main()
+
+def _ensure_webview() -> bool:
+    try:
+        import webview
+        return True
+    except Exception:
+        pass
+    try:
+        print("[*] نصب pywebview برای پنجرهٔ دسکتاپ (فقط بار اول)...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q",
+                               "pywebview"], timeout=600)
+        import webview
+        return True
+    except Exception as e:
+        print(f"[!] pywebview نصب نشد ({e}) → مرورگر")
+        return False
+
+
+_MT_BROWSER_WIN_JS = r"""(function(){
+  if (window.__mtBwBtn) return; window.__mtBwBtn = 1;
+  var REC_KEY = 'mtRec', ACC_KEY = 'mtAcc';
+  var rec = false;
+  try { rec = sessionStorage.getItem(REC_KEY) === '1'; } catch (e) {}
+
+  if (!window.__MT_BLOBS) window.__MT_BLOBS = {};
+  function hold(k, b){
+    try{
+      if(!b) return;
+      var ex = window.__MT_BLOBS[k];
+      if(ex && ex !== 1) return;
+      var n = 0;
+      for (var p in window.__MT_BLOBS) n++;
+      if(n >= 240 && !ex) return;
+      window.__MT_BLOBS[k] = b;
+    }catch(e){}
+  }
+  function findImgEl(u){
+    try{
+      var cand = document.querySelectorAll('img');
+      var k = String(u).split('#')[0];
+      for(var i=0;i<cand.length;i++){
+        var s = '';
+        try{ s = cand[i].currentSrc || cand[i].src || ''; }catch(e){}
+        if(s && s.split('#')[0] === k) return cand[i];
+      }
+    }catch(e){}
+    return null;
+  }
+  function imgHold(u, k){
+    try{
+      var el = findImgEl(u);
+      if(el && el.complete && el.naturalWidth > 0){
+        try{
+          var cv0 = document.createElement('canvas');
+          cv0.width = el.naturalWidth; cv0.height = el.naturalHeight;
+          cv0.getContext('2d').drawImage(el, 0, 0);
+          if(cv0.toBlob){
+            cv0.toBlob(function(b){ if(b) hold(k, b); }, 'image/jpeg', 0.92);
+          }
+          return;
+        }catch(e){}
+      }
+      var im = new Image();
+      im.onload = function(){
+        try{
+          var cv = document.createElement('canvas');
+          cv.width = im.naturalWidth || 1;
+          cv.height = im.naturalHeight || 1;
+          var ctx = cv.getContext('2d');
+          ctx.drawImage(im, 0, 0);
+          if(cv.toBlob){
+            cv.toBlob(function(b){ if(b) hold(k, b); }, 'image/jpeg', 0.92);
+          }
+        }catch(e){}
+      };
+      im.src = u;
+    }catch(e){}
+  }
+  function capb(u){
+    try{
+      if(!u) return;
+      u = String(u).trim();
+      if(u.indexOf('blob:') !== 0) return;
+      var k = u.split('#')[0];
+      if(window.__MT_BLOBS[k]) return;
+      window.__MT_BLOBS[k] = 1;
+      try{
+        fetch(u).then(function(r){ return r.ok ? r.blob() : null; })
+          .then(function(b){
+            if(b) hold(k, b);
+            else{
+              try{ delete window.__MT_BLOBS[k]; }catch(e){}
+              imgHold(u, k);
+            }
+          }).catch(function(){
+            try{ delete window.__MT_BLOBS[k]; }catch(e){}
+            imgHold(u, k);
+          });
+      }catch(e){
+        try{ delete window.__MT_BLOBS[k]; }catch(e2){}
+        imgHold(u, k);
+      }
+    }catch(e){}
+  }
+  try{
+    if(!window.__mtCOHook){
+      window.__mtCOHook = 1;
+      var _co = URL.createObjectURL;
+      URL.createObjectURL = function(b){
+        var u = '';
+        try{ u = _co.apply(this, arguments); }
+        catch(e){ return _co.apply(this, arguments); }
+        try{
+          if(b && typeof Blob !== 'undefined' && b instanceof Blob &&
+             String(b.type || '').indexOf('image/') === 0 &&
+             (b.size || 0) > 12000)
+            hold(String(u).split('#')[0], b);
+        }catch(e){}
+        return u;
+      };
+    }
+  }catch(e){}
+
+  var st = null;
+  var box = null, menu = null, fold = null;
+
+  function css(){
+    try{
+      if(st && st.parentNode) return;
+      st = document.createElement('style');
+      st.textContent =
+        '#mtbw{position:fixed!important;left:0!important;right:0!important;'
+        +'top:0!important;z-index:2147483647!important;direction:rtl;'
+        +'font-family:Tahoma,Arial,sans-serif;display:flex!important;'
+        +'align-items:center;gap:8px;background:rgba(13,13,16,.97)!important;'
+        +'border-bottom:1px solid #1f1f24;padding:8px 10px;box-sizing:border-box;'
+        +'box-shadow:0 8px 28px rgba(0,0,0,.55)}'
+        +'#mtbw .mturl{flex:1;min-width:110px;direction:ltr;text-align:left;'
+        +'background:#1a1f2b;color:#e7ebf3;border:1px solid #273043;'
+        +'border-radius:20px;padding:9px 14px;font-size:13px;outline:none;'
+        +'font-family:inherit}'
+        +'#mtbw .mturl:focus{border-color:#e8590c}'
+        +'#mtbw button{border:0;cursor:pointer;font-weight:700;font-size:13px;'
+        +'color:#fff;background:linear-gradient(135deg,#ff4a3d,#c9271c);'
+        +'border-radius:12px;padding:9px 14px;font-family:inherit;'
+        +'white-space:nowrap}'
+        +'#mtbw .mtgo{background:#2d3649}'
+        +'#mtbw .mtnav{background:#2d3649;width:42px;flex:0 0 42px;'
+        +'padding:9px 0;text-align:center;font-size:16px;line-height:1}'
+        +'#mtbw .mtcnt{color:#97948c;font-size:11.5px;max-width:190px;'
+        +'overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
+        +'.mtmenu{position:fixed;z-index:2147483647;direction:rtl;'
+        +'background:rgba(20,22,28,.98);border:1px solid #273043;'
+        +'border-radius:14px;padding:8px;box-shadow:0 14px 38px rgba(0,0,0,.6);'
+        +'display:flex;flex-direction:column;gap:6px;'
+        +'font-family:Tahoma,Arial,sans-serif}'
+        +'.mtmenu .mtmi{background:#1a1f2b;color:#e7ebf3;border:0;'
+        +'cursor:pointer;font-weight:700;font-size:13px;border-radius:10px;'
+        +'padding:11px 18px;text-align:right;font-family:inherit;'
+        +'white-space:nowrap}'
+        +'.mtmenu .mtmi:hover{background:#2d3649}'
+        +'.mtfold{position:fixed;z-index:2147483647;direction:rtl;'
+        +'top:50%;left:50%;transform:translate(-50%,-50%);'
+        +'background:linear-gradient(180deg,#171b24,#10141c);'
+        +'border:1px solid #2a3242;'
+        +'border-radius:18px;padding:16px;box-shadow:0 24px 60px rgba(0,0,0,.7);'
+        +'display:flex;flex-direction:column;gap:12px;'
+        +'font-family:Tahoma,Arial,sans-serif;width:min(640px,94vw);'
+        +'max-height:78vh;box-sizing:border-box}'
+        +'.mtfold .mtfh{font-weight:800;font-size:15px;color:#e7ebf3;'
+        +'display:flex;align-items:center;gap:8px;padding:0 2px}'
+        +'.mtfold .mtfh .tt{flex:1;min-width:0}'
+        +'.mtfold .mtfh .sub{font-weight:400;font-size:11.5px;color:#8a93a8;'
+        +'margin-top:2px}'
+        +'.mtfold .mtsub{border:0;background:#2d3649;color:#c8ceda;'
+        +'font-family:inherit;font-size:11.5px;font-weight:700;'
+        +'border-radius:10px;padding:5px 10px;cursor:pointer;flex:none}'
+        +'.mtfold .mtfl{overflow:auto;display:flex;flex-direction:column;'
+        +'gap:8px;min-width:0;padding:2px}'
+        +'.mtfold .frow{background:#1a1f2b;border:1px solid #232b3b;'
+        +'border-radius:14px;padding:10px 12px;display:flex;'
+        +'flex-direction:column;gap:8px;cursor:pointer;'
+        +'font-family:inherit}'
+        +'.mtfold .frow:hover{background:#212839}'
+        +'.mtfold .frow.on{border-color:#ff4a3d;background:#231d18}'
+        +'.mtfold .frow .top{display:flex;align-items:center;gap:10px}'
+        +'.mtfold .frow input{accent-color:#ff4a3d;width:17px;height:17px;'
+        +'flex:none}'
+        +'.mtfold .frow .name{flex:1;min-width:0;direction:ltr;'
+        +'text-align:left;color:#e7ebf3;font-size:12.5px;'
+        +'word-break:break-all;line-height:1.6}'
+        +'.mtfold .frow .cnt2{flex:none;background:#2d3649;border-radius:10px;'
+        +'color:#fff;font-size:11.5px;font-weight:700;padding:3px 10px}'
+        +'.mtfold .frow .exp{flex:none;border:0;background:#2d3649;'
+        +'color:#c8ceda;font-family:inherit;font-size:11.5px;font-weight:700;'
+        +'border-radius:10px;padding:5px 10px;cursor:pointer}'
+        +'.mtfold .frow .thumbs{display:flex;gap:6px;overflow:hidden}'
+        +'.mtfold .frow .thumbs .th{width:58px;height:58px;border-radius:10px;'
+        +'background:#232b3b center/cover no-repeat;flex:none;'
+        +'border:1px solid #2a3242}'
+        +'.mtfold .frow .grid{display:grid;'
+        +'grid-template-columns:repeat(auto-fill,minmax(74px,1fr));gap:6px}'
+        +'.mtfold .frow .grid .th{width:100%;aspect-ratio:2/3;'
+        +'border-radius:10px;background:#232b3b center/cover no-repeat;'
+        +'border:2px solid transparent;opacity:.35;'
+        +'transition:opacity .15s,border-color .15s;cursor:pointer;'
+        +'position:relative}'
+        +'.mtfold .frow .grid .th.on{opacity:1;border-color:#ff4a3d}'
+        +'.mtfold .frow .grid .th .no{position:absolute;bottom:3px;left:3px;'
+        +'background:rgba(0,0,0,.65);color:#fff;font-size:10px;'
+        +'border-radius:6px;padding:1px 5px}'
+        +'.mtfold .mtfb{display:flex;gap:8px;padding:0 2px}'
+        +'.mtfold .mtfb button{border:0;cursor:pointer;font-weight:700;'
+        +'font-size:13px;color:#fff;border-radius:10px;padding:10px 18px;'
+        +'font-family:inherit}'
+        +'.mtfold .mtok{background:linear-gradient(135deg,#ff4a3d,#c9271c)}'
+        +'.mtfold .mtno{background:#2d3649}';
+      (document.head || document.documentElement).appendChild(st);
+    }catch(e){}
+  }
+
+  function abs(u){
+    try{ var a = document.createElement('a'); a.href = u; return a.href; }
+    catch(e){ return null; }
+  }
+  function qsz(u){
+    try{
+      var m = String(u).match(/[?&](?:type|size|w|h|width|height)=(f?)(\d{1,4})(?:[_x](\d{1,4}))?/i);
+      if(!m) return 0;
+      var a = parseInt(m[2],10)||0;
+      var b = parseInt(m[3]||'0',10)||0;
+      if(a>0 && b>0) return Math.max(a,b);
+      if(m[1] && a>0) return a;
+      return 0;
+    }catch(e){ return 0; }
+  }
+  function junk(u){
+    if(!u) return 1;
+    u = String(u);
+    if(u.indexOf('data:') === 0) return 1;
+    if(!/^https?:/i.test(u) && u.indexOf('blob:') !== 0) return 1;
+    var b = u.split(/[?#]/)[0];
+    if(/\.(svg|ico|gif|css|js|mjs|json|html?|xml|txt|pdf|zip|rar|7z|gz|mp4|webm|mp3|m4a|ogg|wav|woff2?|ttf|otf|eot|map)$/i.test(b)) return 1;
+    if(/[-_]\d{2,4}x\d{2,4}\.(jpe?g|png|webp|avif)$/i.test(b)) return 1;
+    if(/\/\d{2,4}x\d{2,4}\//i.test(b)) return 1;
+    if(/(login|signin|signup|register|servicelogin|oauth)/i.test(b)) return 1;
+    var q = qsz(u);
+    if(q>0 && q<=400) return 1;
+    if(/(logo|icon|avatar|banner|sprite|favicon|badge|flag|button|emoji|thumb(nail)?s?|placeholder|blank|spacer|transparen|loading|spinner|pixel|profile|rating|share|follow|comment|credits)/i.test(b)) return 1;
+    if(/(?:^|[^a-z0-9])ads?[._\/-]/i.test(b)) return 1;
+    if(/\/(covers?|thumbs?|thumbnails?|avatars?|banners?|creatives?|gifs?|decorations?|emojis?|smileys?|stickers?)\//i.test(b)) return 1;
+    if(/(default|anon|guest|blank)[-_]?(pp|avatar|user|profile|image)/i.test(b)) return 1;
+    if(/(pubadx|adservice|adserver|doubleclick|adnxs|propellerads?|onclck|adcash|adsterra|hilltopads?|clickadu|sovrn|taboola|outbrain|zedo|buysellads?|sharethrough|smartadserver|openx|rubicon|criteo|pubmatic|media\.net|jumpg-assets)/i.test(b)) return 1;
+    return 0;
+  }
+  function keyOf(u){
+    var s = String(u);
+    var b = s.split(/[?#]/)[0];
+    if(!/\.(jpe?g|png|webp|avif|bmp|tiff?)$/i.test(b))
+      return s.split('#')[0];
+    return b.replace(/[-_]\d{2,4}x\d{2,4}\./i, '.');
+  }
+  var DATA_ATTS = ['data-src','data-lazy-src','data-original','data-original-src',
+    'data-orig-src','data-lazy','data-url','data-image','data-echo','data-asurl',
+    'data-cfsrc','data-hi-res-src','data-full-src','data-full_image',
+    'data-large-src','data-file','data-path','data-actualsrc'];
+  function bestSrcset(ss){
+    try{
+      var parts = String(ss).split(','), best = '', bw = -1;
+      for(var k=0;k<parts.length;k++){
+        var tk = parts[k].trim().split(/\s+/);
+        var u0 = tk[0] || '';
+        var w0 = parseInt(String(tk[1]||'').replace(/[^0-9]/g,''),10)||0;
+        if(u0 && w0 >= bw){ bw = w0; best = u0; }
+      }
+      return best;
+    }catch(e){ return ''; }
+  }
+
+  function collectPage(){
+    var seen = {}, picked = [];
+    function add(u){
+      try{
+        if(!u) return;
+        u = String(u).trim();
+        if(u.indexOf('blob:') === 0){
+          var kb = u.split('#')[0];
+          if(seen[kb]) return;
+          seen[kb] = 1; picked.push(u);
+          capb(u);
+          return;
+        }
+        u = abs(u);
+        if(!u) return;
+        if(junk(u)) return;
+        try{ if(u === location.href) return; }catch(e){}
+        var k = keyOf(u);
+        if(seen[k]) return;
+        seen[k] = 1; picked.push(u);
+      }catch(e){}
+    }
+    function domPass(){
+      try{
+        var els = document.querySelectorAll('img,source,a[href],[style*="url("]');
+        for(var i=0;i<els.length;i++){
+          var el = els[i];
+          var tg = el.tagName;
+          if(tg === 'A'){
+            try{
+              var h = el.getAttribute('href') || '';
+              if(/^https?:/i.test(h) && /\.(jpe?g|png|webp|avif|bmp)([?#]|$)/i.test(h)) add(h);
+            }catch(e){}
+            continue;
+          }
+          if(tg !== 'IMG' && tg !== 'SOURCE'){
+            try{
+              var mm = String(el.getAttribute('style')||'').match(/url\((['"]?)([^'")]+)\1\)/i);
+              if(mm && mm[2]) add(mm[2]);
+            }catch(e){}
+            continue;
+          }
+          var nw=0, nh=0, loaded=false;
+          try{ loaded = !!(el.complete && el.naturalWidth>0);
+               nw = el.naturalWidth||0; nh = el.naturalHeight||0; }catch(e){}
+          var u = '';
+          try{ u = el.currentSrc || el.src || ''; }catch(e){}
+          if(u && u.indexOf('data:') === 0) u = '';
+          if(u && loaded && nw && nh && Math.max(nw,nh) < 300) u = '';
+          if(u) add(u);
+          try{
+            var ss = el.getAttribute('srcset') || el.getAttribute('data-srcset');
+            if(ss){ var bs = bestSrcset(ss); if(bs) add(bs); }
+          }catch(e){}
+          for(var j=0;j<DATA_ATTS.length;j++){
+            try{ var v = el.getAttribute(DATA_ATTS[j]);
+                 if(v && v.length>4) add(v); }catch(e){}
+          }
+        }
+      }catch(e){}
+    }
+    function perfPass(){
+      try{
+        var rs = performance.getEntriesByType('resource');
+        for(var i=0;i<rs.length;i++){
+          var en = rs[i] || {};
+          var n = String(en.name || '');
+          if(!n) continue;
+          var b = n.split(/[?#]/)[0];
+          var t = String(en.initiatorType || '');
+          if(/\.(jpe?g|png|webp|avif|bmp|tiff?)$/i.test(b)){ add(n); continue; }
+          if(t === 'img') add(n);
+          else if(t === 'fetch' || t === 'xmlhttprequest' || t === 'other'){
+            if(/\.(jpe?g|png|webp|avif|bmp|tiff?)([?#]|$)/i.test(n)) add(n);
+          }
+        }
+      }catch(e){}
+    }
+    domPass();
+    perfPass();
+    if(picked.length) return picked;
+    try{
+      var sc = document.querySelectorAll('script');
+      var re = /https?:\\?\/\\?\/[^"'\s\\<>()[\]]+?\.(?:jpe?g|png|webp|avif|bmp)(?:\?[^"'\\\s<>()[\]]*)?/gi;
+      var m, guard = 0;
+      for(var i=0;i<sc.length && guard<800;i++){
+        var txt = '';
+        try{ txt = sc[i].textContent || ''; }catch(e){ continue; }
+        if(!txt || txt.length < 10) continue;
+        re.lastIndex = 0;
+        while((m = re.exec(txt)) && guard < 800){
+          guard++;
+          try{ add(m[0].replace(/\\\//g,'/')); }catch(e){}
+        }
+      }
+    }catch(e){}
+    return picked;
+  }
+
+  function mpViewer(){
+    try{
+      if(/(^|\.)mangaplus\.shueisha\.co\.jp$/i.test(location.host) &&
+         location.pathname.indexOf('/viewer/') === 0) return location.href;
+    }catch(e){}
+    return '';
+  }
+
+  function accLoad(){
+    try{
+      var s = sessionStorage.getItem(ACC_KEY);
+      var a = s ? JSON.parse(s) : null;
+      return (a && a.length) ? a : [];
+    }catch(e){ return []; }
+  }
+  function accSave(list){
+    try{ sessionStorage.setItem(ACC_KEY, JSON.stringify(list.slice(-800))); }
+    catch(e){}
+  }
+  function accClear(){
+    try{ sessionStorage.removeItem(ACC_KEY); }catch(e){}
+  }
+
+  function netRec(u){
+    try{
+      if(!rec) return;
+      if(!u) return;
+      u = String(u).trim();
+      if(u.indexOf('data:') === 0) return;
+      if(u.indexOf('blob:') === 0){ capb(u); return; }
+      if(!/^https?:/i.test(u)) return;
+      var au = abs(u);
+      if(!au) return;
+      if(junk(au)) return;
+      var a = accLoad();
+      var k = keyOf(au);
+      for(var i=0;i<a.length;i++){ if(keyOf(a[i]) === k) return; }
+      a.push(au);
+      accSave(a);
+    }catch(e){}
+  }
+  function netHook(){
+    if (window.__mtNetHook) return; window.__mtNetHook = 1;
+    try{
+      var _po = new PerformanceObserver(function(list){
+        try{
+          var es = list.getEntries();
+          for(var i=0;i<es.length;i++){
+            var en = es[i] || {};
+            var n = String(en.name || '');
+            if(!n) continue;
+            var b = n.split(/[?#]/)[0];
+            var t = String(en.initiatorType || '');
+            if(/\.(jpe?g|png|webp|avif|bmp|tiff?)$/i.test(b) || t === 'img' ||
+               /\.(jpe?g|png|webp|avif|bmp|tiff?)([?#]|$)/i.test(n)){
+              netRec(n);
+            }
+          }
+        }catch(e){}
+      });
+      _po.observe({ entryTypes: ['resource'], buffered: true });
+    }catch(e){}
+    try{
+      var _f = window.fetch;
+      if (typeof _f === 'function' && !window.__mtFH){
+        window.__mtFH = 1;
+        window.fetch = function(){
+          var p;
+          try{ p = _f.apply(this, arguments); }catch(e){ throw e; }
+          try{
+            var a0 = arguments[0];
+            var u0 = '';
+            if (a0){
+              if (typeof a0 === 'string') u0 = a0;
+              else if (a0.url) u0 = String(a0.url);
+            }
+            p.then(function(r){
+              try{
+                var ct = (r.headers && r.headers.get('content-type')) || '';
+                if (/^image\//i.test(String(ct).trim())) netRec(u0);
+              }catch(e){}
+            }).catch(function(){});
+          }catch(e){}
+          return p;
+        };
+      }
+    }catch(e){}
+    try{
+      var _o = XMLHttpRequest.prototype.open;
+      var _s = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function(m, u){
+        try{ this.__mtU = String(u || ''); }catch(e){}
+        return _o.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function(){
+        try{
+          var x = this;
+          x.addEventListener('loadend', function(){
+            try{
+              var ct = '';
+              try{ ct = x.getResponseHeader('content-type') || ''; }catch(e){}
+              var ru = '';
+              try{ ru = x.responseURL || x.__mtU || ''; }catch(e){}
+              if (/^image\//i.test(String(ct).trim())) netRec(ru);
+            }catch(e){}
+          });
+        }catch(e){}
+        return _s.apply(this, arguments);
+      };
+    }catch(e){}
+  }
+  netHook();
+
+  function collectAll(){
+    var acc = accLoad();
+    var page = collectPage();
+    var seen = {}, out = [], i, u, k;
+    for(i=0;i<page.length;i++){
+      u = page[i]; k = (u.indexOf('blob:') === 0) ? u.split('#')[0] : keyOf(u);
+      if(!seen[k]){ seen[k] = 1; out.push(u); }
+    }
+    for(i=0;i<acc.length;i++){
+      u = acc[i]; k = keyOf(u);
+      if(!seen[k]){ seen[k] = 1; out.push(u); }
+    }
+    var keep = [];
+    for(i=0;i<out.length;i++){
+      if(/^https?:/i.test(out[i])) keep.push(out[i]);
+    }
+    accSave(keep);
+    return out;
+  }
+
+  function folderOf(u){
+    if(String(u).indexOf('blob:') === 0) return 'blob:';
+    try{
+      var a = document.createElement('a'); a.href = u;
+      var p = a.pathname || '/';
+      var c = p.lastIndexOf('/');
+      p = c >= 0 ? p.slice(0, c+1) : '/';
+      return a.protocol + '//' + a.hostname + p;
+    }catch(e){
+      return String(u).split('#')[0].split('?')[0];
+    }
+  }
+  function hostOf(u){
+    if(String(u).indexOf('blob:') === 0) return 'blob:';
+    try{
+      var a2 = document.createElement('a'); a2.href = u;
+      return a2.protocol + '//' + a2.hostname;
+    }catch(e){
+      return String(u).split('#')[0].split('?')[0];
+    }
+  }
+  function shortFolder(f){
+    if(f === 'blob:') return 'درون صفحه (رمزگشایی‌شده)';
+    f = String(f).replace(/^https?:\/\//, '');
+    if(f.length > 46) f = f.slice(0,20) + '…' + f.slice(-24);
+    return f;
+  }
+
+  css();
+  box = document.createElement('div'); box.id = 'mtbw';
+  var back = document.createElement('button');
+  back.type = 'button'; back.className = 'mtnav';
+  back.textContent = '→'; back.title = 'عقب';
+  back.onclick = function(){ try{ history.back(); }catch(e){} };
+  var fwd = document.createElement('button');
+  fwd.type = 'button'; fwd.className = 'mtnav';
+  fwd.textContent = '←'; fwd.title = 'جلو';
+  fwd.onclick = function(){ try{ history.forward(); }catch(e){} };
+  var url = document.createElement('input'); url.type = 'text';
+  url.className = 'mturl';
+  url.placeholder = 'جستجو یا آدرس سایت…';
+  try{ url.value = location.href; }catch(e){}
+  function isDomain(u){
+    return !/\s/.test(u) && /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+(:\d+)?([\/?#].*)?$/.test(u);
+  }
+  function go(){
+    try{
+      var u = String(url.value || '').trim();
+      if(!u) return;
+      if(!/^https?:/i.test(u)){
+        if(isDomain(u)) u = 'https://' + u;
+        else u = 'https://www.google.com/search?q=' + encodeURIComponent(u);
+      }
+      if(u === location.href) return;
+      location.href = u;
+    }catch(e){}
+  }
+  url.addEventListener('keydown', function(ev){
+    if(ev.key === 'Enter' || ev.keyCode === 13){ ev.preventDefault(); go(); return; }
+    if(ev.ctrlKey || ev.metaKey){
+      if(ev.key === 'a' || ev.key === 'A' || ev.keyCode === 65){
+        ev.preventDefault(); ev.stopPropagation();
+        try{ url.select(); }catch(e){}
+      }
+    }
+  });
+  url.addEventListener('focus', function(){
+    try{ setTimeout(function(){ try{ url.select(); }catch(e){} }, 0); }catch(e){}
+  });
+  try{
+    window.addEventListener('keydown', function(ev){
+      try{
+        if(ev.target !== url) return;
+        if(ev.ctrlKey || ev.metaKey){
+          var kk = ev.key || '';
+          if(kk === 'a' || kk === 'A' || ev.keyCode === 65){
+            try{ ev.preventDefault(); }catch(e){}
+            try{ ev.stopPropagation(); }catch(e){}
+            try{ url.select(); }catch(e){}
+          }
+        }
+      }catch(e){}
+    }, true);
+  }catch(e){}
+  var goBtn = document.createElement('button');
+  goBtn.type = 'button'; goBtn.className = 'mtgo'; goBtn.textContent = 'برو';
+  goBtn.onclick = go;
+  var cnt = document.createElement('span'); cnt.className = 'mtcnt';
+  cnt.textContent = '…';
+  var mainBtn = document.createElement('button');
+  mainBtn.type = 'button';
+  mainBtn.textContent = rec ? '🖼 استخراج' : '▶ شروع ضبط';
+
+  function closeAll(){
+    try{ if(menu && menu.parentNode) menu.parentNode.removeChild(menu); }catch(e){}
+    try{ if(fold && fold.parentNode) fold.parentNode.removeChild(fold); }catch(e){}
+    menu = null; fold = null;
+  }
+
+  function clearRec(){
+    rec = false;
+    try{ sessionStorage.removeItem(REC_KEY); }catch(e){}
+    accClear();
+  }
+
+  function hasBlobRec(list){
+    for(var i=0;i<list.length;i++){
+      if(String(list[i]).indexOf('blob:') === 0) return true;
+    }
+    return false;
+  }
+  function autoScroll(cb){
+    try{
+      if(window.__MT_SCROLLING){ cb(); return; }
+      window.__MT_SCROLLING = 1;
+      window.__MT_SCROLL_DONE = 0;
+      var step = Math.max(500, Math.floor(window.innerHeight * 0.85));
+      var y = 0, n = 0, stable = 0, lastH = 0;
+      function H(){
+        try{
+          return Math.max(
+            document.body ? document.body.scrollHeight : 0,
+            document.documentElement ?
+              document.documentElement.scrollHeight : 0);
+        }catch(e){ return 0; }
+      }
+      lastH = H();
+      function tick(){
+        try{
+          y += step; window.scrollTo(0, y); n++;
+          var h = H();
+          if(h === lastH) stable++; else { stable = 0; lastH = h; }
+          var atBottom = (y + window.innerHeight >= h - 8);
+          if((atBottom && stable >= 3) || n > 200){
+            try{ window.scrollTo(0, 0); }catch(e){}
+            window.__MT_SCROLL_DONE = 1;
+            cb(); return;
+          }
+          setTimeout(tick, 280);
+        }catch(e){
+          try{ window.__MT_SCROLL_DONE = 1; }catch(e2){}
+          cb();
+        }
+      }
+      tick();
+    }catch(e){ cb(); }
+  }
+
+  function doExtract(){
+    closeAll();
+    var list = collectAll();
+    if(rec && (!list.length || hasBlobRec(list))){
+      cnt.textContent = '… اسکرول خودکار برای گرفتن همهٔ صفحه‌ها';
+      autoScroll(function(){ afterCollect(collectAll()); });
+      return;
+    }
+    afterCollect(list);
+  }
+  function afterCollect(list){
+    if(!list.length){
+      var mp = mpViewer();
+      if(mp){
+        showModeMenu([mp],
+          'عکس‌های این فصل در حافظهٔ مرورگر پیدا نشد — موتور خودش از API رسمی می‌گیرد',
+          true);
+        return;
+      }
+      alert('هیچ عکسی ضبط نشد — صفحه فصل را باز کن و ورق بزن');
+      return;
+    }
+    var rank = {};
+    for(var r0=0;r0<list.length;r0++) rank[list[r0]] = r0 + 1;
+    var folders = {}, order = [];
+    for(var i=0;i<list.length;i++){
+      var f = folderOf(list[i]);
+      if(!folders[f]){ folders[f] = []; order.push(f); }
+      folders[f].push(list[i]);
+    }
+    if(order.length > Math.max(8, Math.floor(list.length * 0.6))){
+      var byHost = {}, hOrder = [];
+      for(var h0=0;h0<list.length;h0++){
+        var hh = hostOf(list[h0]);
+        if(!byHost[hh]){ byHost[hh] = []; hOrder.push(hh); }
+        byHost[hh].push(list[h0]);
+      }
+      folders = byHost; order = hOrder;
+    }
+    order.sort(function(a,b){ return folders[b].length - folders[a].length; });
+    showFolders(order, folders, rank);
+  }
+
+  function showFolders(order, folders, rank){
+    closeAll();
+    rank = rank || {};
+    var flat = [];
+    var keyBy = {};
+    for(var f0=0;f0<order.length;f0++){
+      for(var f1=0;f1<folders[order[f0]].length;f1++){
+        var u00 = folders[order[f0]][f1];
+        keyBy[u00] = order[f0];
+        flat.push(u00);
+      }
+    }
+    if(!flat.length){ return; }
+    var picks = {};
+    for(var i=0;i<order.length;i++) picks[order[i]] = {};
+    function addAll(fk){
+      var a = folders[fk];
+      for(var j=0;j<a.length;j++) picks[fk][a[j]] = 1;
+    }
+    var anyDefault = false;
+    for(var i2=0;i2<order.length;i2++){
+      if(folders[order[i2]].length >= 2){ addAll(order[i2]); anyDefault = true; }
+    }
+    if(!anyDefault && order.length) addAll(order[0]);
+    function imgSafe(u){ return String(u).split("'").join('%27'); }
+    function thImg(d, u){
+      try{
+        d.style.overflow = 'hidden';
+        d.style.position = 'relative';
+        var im = document.createElement('img');
+        im.loading = 'lazy'; im.decoding = 'async';
+        im.alt = '';
+        im.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;'
+          + 'object-fit:cover;border-radius:10px;display:block;background:#232b3b;';
+        im.onerror = function(){
+          try{
+            if(String(u).indexOf('blob:') === 0 && !im.__m){
+              im.__m = 1;
+              var mb = window.__MT_BLOBS[String(u).split('#')[0]];
+              if(mb && mb !== 1){
+                try{
+                  var fr = new FileReader();
+                  fr.onload = function(){
+                    var s = String(fr.result || '');
+                    var im2 = new Image();
+                    im2.onload = function(){
+                      try{
+                        var cv = document.createElement('canvas');
+                        var mw = im2.naturalWidth || 1, mh = im2.naturalHeight || 1;
+                        var sc = Math.min(1, 240 / Math.max(mw, mh));
+                        cv.width = Math.max(1, Math.round(mw * sc));
+                        cv.height = Math.max(1, Math.round(mh * sc));
+                        cv.getContext('2d').drawImage(im2, 0, 0, cv.width, cv.height);
+                        im.src = cv.toDataURL('image/jpeg', 0.72);
+                      }catch(e3){}
+                    };
+                    im2.onerror = function(){ try{ im.src = s; }catch(e4){} };
+                    im2.src = s;
+                  };
+                  fr.onerror = function(){};
+                  fr.readAsDataURL(mb);
+                }catch(e5){}
+                return;
+              }
+            }
+            if(!im.__r){
+              im.__r = 1;
+              im.referrerPolicy = 'no-referrer';
+              im.src = u;
+            }
+          }catch(e){}
+        };
+        im.src = u;
+        d.appendChild(im);
+      }catch(e){
+        try{ d.style.backgroundImage = "url('" + imgSafe(u) + "')"; }catch(e2){}
+      }
+    }
+    function showFull(u){
+      var old = document.getElementById('mtFullOv');
+      try{ if(old && old.parentNode) old.parentNode.removeChild(old); }catch(e){}
+      var fv = document.createElement('div'); fv.id = 'mtFullOv';
+      fv.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;'
+        + 'z-index:2147483647;background:rgba(4,6,10,.96);display:flex;'
+        + 'align-items:center;justify-content:center;';
+      var wrap = document.createElement('div');
+      wrap.style.cssText = 'position:relative;max-width:96vw;max-height:92vh;'
+        + 'display:flex;align-items:center;justify-content:center;';
+      var im = document.createElement('img');
+      im.decoding = 'async';
+      im.style.cssText = 'max-width:96vw;max-height:92vh;object-fit:contain;'
+        + 'border-radius:10px;background:#10141c;box-shadow:0 24px 70px rgba(0,0,0,.85);';
+      var ld = document.createElement('div');
+      ld.textContent = '… در حال بارگذاری';
+      ld.style.cssText = 'position:absolute;top:10px;left:0;right:0;text-align:center;'
+        + 'color:#8a93a8;font-size:12.5px;direction:rtl;';
+      var errm = document.createElement('div');
+      errm.style.cssText = 'display:none;color:#ffb4ad;font-size:12.5px;'
+        + 'text-align:center;max-width:82vw;padding:10px;direction:rtl;line-height:2;';
+      var x = document.createElement('button'); x.type = 'button'; x.textContent = '✕';
+      x.style.cssText = 'position:fixed;top:14px;left:14px;width:42px;height:42px;'
+        + 'border-radius:12px;border:1px solid #2a3242;background:rgba(23,27,36,.92);'
+        + 'color:#e7ebf3;font-size:17px;font-weight:700;cursor:pointer;z-index:2147483647;';
+      var tip = document.createElement('div');
+      tip.textContent = 'برای بستن اینجا کلیک کن';
+      tip.style.cssText = 'position:fixed;bottom:12px;left:0;right:0;text-align:center;'
+        + 'color:#8a93a8;font-size:11.5px;z-index:2147483647;';
+      var bornAt = Date.now();
+      var stg = 0;
+      function closeFv(){ try{ if(fv.parentNode) fv.parentNode.removeChild(fv); }catch(e){} }
+      function failMsg(){
+        ld.style.display = 'none';
+        try{ im.style.display = 'none'; }catch(e){}
+        errm.textContent = 'تصویر بارگذاری نشد — سایت اجازه‌ی نمایش مستقیم نمی‌دهد';
+        errm.style.display = '';
+      }
+      function setSrc(s){
+        im.onload = function(){
+          ld.style.display = 'none'; errm.style.display = 'none';
+          try{ im.style.display = ''; }catch(e){}
+        };
+        im.src = s;
+      }
+      im.onload = function(){
+        ld.style.display = 'none'; errm.style.display = 'none';
+        try{ im.style.display = ''; }catch(e){}
+      };
+      function hostFetch(){
+        try{
+          if(window.pywebview && window.pywebview.api &&
+             window.pywebview.api.fetchImg){
+            ld.textContent = '… در حالِ دریافت از اپ';
+            var ref = '';
+            try{ ref = String(location.href || ''); }catch(e){}
+            window.pywebview.api.fetchImg(String(u), ref, String(document.cookie || '')).then(function(d){
+              if(d && String(d).indexOf('data:image') === 0){ setSrc(String(d)); }
+              else failMsg();
+            }).catch(function(){ failMsg(); });
+            return;
+          }
+        }catch(e){}
+        failMsg();
+      }
+      im.onerror = function(){
+        stg++;
+        if(stg === 1){
+          ld.textContent = '… تلاش مجدد';
+          try{ im.referrerPolicy = 'no-referrer'; }catch(e){}
+          try{ im.src = String(u); }catch(e){ hostFetch(); }
+          return;
+        }
+        if(stg === 2){
+          ld.textContent = '… تلاش مجدد';
+          try{
+            fetch(String(u), { credentials: 'include' }).then(function(r){
+              return r.ok ? r.blob() : null;
+            }).then(function(b){
+              if(!b) throw 0;
+              return new Promise(function(res){
+                try{
+                  var f = new FileReader();
+                  f.onload = function(){ res(String(f.result || '')); };
+                  f.onerror = function(){ res(''); };
+                  f.readAsDataURL(b);
+                }catch(e){ res(''); }
+              });
+            }).then(function(d){
+              if(d && String(d).indexOf('data:image') === 0) setSrc(d);
+              else hostFetch();
+            }).catch(function(){ hostFetch(); });
+          }catch(e){ hostFetch(); }
+          return;
+        }
+        hostFetch();
+      };
+      fv.onclick = function(){
+        if(Date.now() - bornAt < 350) return;
+        closeFv();
+      };
+      x.onclick = function(ev){ ev.stopPropagation(); closeFv(); };
+      im.onclick = function(ev){ ev.stopPropagation(); };
+      wrap.appendChild(im); wrap.appendChild(ld); wrap.appendChild(errm);
+      fv.appendChild(wrap); fv.appendChild(x); fv.appendChild(tip);
+      (document.body || document.documentElement).appendChild(fv);
+      var memB = null;
+      try{
+        if(String(u).indexOf('blob:') === 0){
+          var mb = window.__MT_BLOBS[String(u).split('#')[0]];
+          if(mb && mb !== 1) memB = mb;
+        }
+      }catch(e){}
+      if(memB){
+        blobToData(memB).then(function(d){
+          if(d && d.indexOf('data:image') === 0) setSrc(d);
+          else{ try{ im.src = String(u); }catch(e){ hostFetch(); } }
+        });
+      }else{
+        im.src = String(u);
+      }
+    }
+    function armHold(el, u){
+      var ht = null;
+      function kill(){ if(ht){ clearTimeout(ht); ht = null; } }
+      function fire(){
+        kill();
+        try{ el.__held = 1; }catch(e){}
+        showFull(u);
+      }
+      function down(){
+        kill();
+        ht = setTimeout(fire, 320);
+      }
+      try{
+        el.style.webkitUserSelect = 'none';
+        el.style.userSelect = 'none';
+        el.style.webkitTouchCallout = 'none';
+        try{ el.style.touchAction = 'pan-y'; }catch(e){}
+        el.addEventListener('pointerdown', function(ev){
+          try{ if(ev.button != null && ev.button !== 0) return; }catch(e){}
+          try{ ev.stopPropagation(); }catch(e){}
+          down();
+        });
+        if(!window.PointerEvent){
+          el.addEventListener('mousedown', function(ev){
+            try{ if(ev.button !== 0) return; }catch(e){}
+            down();
+          });
+          el.addEventListener('touchstart', function(){ down(); }, { passive: true });
+        }
+        var kills = ['pointerup','pointerleave','pointercancel',
+                     'mouseup','mouseleave','touchend','touchcancel'];
+        for(var k=0;k<kills.length;k++)
+          el.addEventListener(kills[k], kill);
+        el.addEventListener('contextmenu', function(ev){
+          try{ ev.preventDefault(); }catch(e){}
+          try{ ev.stopPropagation(); }catch(e){}
+          fire();
+        });
+        el.addEventListener('dragstart', function(ev){
+          try{ ev.preventDefault(); }catch(e){}
+        });
+      }catch(e){}
+    }
+    fold = document.createElement('div'); fold.className = 'mtfold';
+    var h = document.createElement('div'); h.className = 'mtfh';
+    var tt = document.createElement('div'); tt.className = 'tt';
+    var t1 = document.createElement('div');
+    t1.textContent = 'پوشه‌های عکس (' + order.length + ')';
+    var t2 = document.createElement('div'); t2.className = 'sub';
+    t2.textContent = 'کلیک = انتخاب • نگه‌داشتن روی عکس = پیش‌نمایش کامل';
+    tt.appendChild(t1); tt.appendChild(t2); h.appendChild(tt);
+    function mkH(txt, fn){
+      var b = document.createElement('button');
+      b.type = 'button'; b.className = 'mtsub'; b.textContent = txt;
+      b.onclick = function(ev){
+        ev.stopPropagation();
+        for(var q=0;q<order.length;q++) picks[order[q]] = {};
+        if(fn) fn();
+        refresh();
+      };
+      return b;
+    }
+    h.appendChild(mkH('هیچ', null));
+    h.appendChild(mkH('همه', function(){
+      for(var q2=0;q2<order.length;q2++) addAll(order[q2]);
+    }));
+    fold.appendChild(h);
+    var listEl = document.createElement('div'); listEl.className = 'mtfl';
+    var rows = [];
+    function refresh(){
+      for(var r=0;r<rows.length;r++){
+        var rw = rows[r]; var n = 0;
+        var a = folders[rw.fk];
+        for(var z=0;z<a.length;z++) if(picks[rw.fk][a[z]]) n++;
+        rw.cb.checked = n > 0;
+        if(n > 0){ rw.row.classList.add('on'); }
+        else{ rw.row.classList.remove('on'); }
+        rw.cnt2.textContent = (n === a.length)
+          ? (a.length + ' عکس') : (n + '/' + a.length);
+      }
+    }
+    for(var i3=0;i3<order.length;i3++){
+      (function(fi){
+        var fk = order[fi];
+        var arr = folders[fk];
+        var row = document.createElement('div'); row.className = 'frow';
+        var top = document.createElement('div'); top.className = 'top';
+        var cb = document.createElement('input'); cb.type = 'checkbox';
+        var name = document.createElement('div'); name.className = 'name';
+        name.textContent = '\u200E' + shortFolder(fk);
+        var cnt2 = document.createElement('div'); cnt2.className = 'cnt2';
+        var exp = document.createElement('button'); exp.type = 'button';
+        exp.className = 'exp'; exp.textContent = 'پیش‌نمایش';
+        top.appendChild(cb); top.appendChild(name);
+        top.appendChild(cnt2); top.appendChild(exp);
+        row.appendChild(top);
+        var strip = document.createElement('div'); strip.className = 'thumbs';
+        for(var s=0;s<arr.length && s<4;s++){
+          (function(si){
+            var d = document.createElement('div'); d.className = 'th';
+            thImg(d, arr[si]);
+            armHold(d, arr[si]);
+            strip.appendChild(d);
+          })(s);
+        }
+        row.appendChild(strip);
+        var grid = document.createElement('div'); grid.className = 'grid';
+        grid.style.display = 'none';
+        var gsel = [];
+        for(var g=0;g<arr.length;g++){
+          (function(gi){
+            var dd = document.createElement('div'); dd.className = 'th';
+            thImg(dd, arr[gi]);
+            var no = document.createElement('span'); no.className = 'no';
+            no.textContent = String(rank[arr[gi]] || (gi + 1)); dd.appendChild(no);
+            if(picks[fk][arr[gi]]) dd.classList.add('on');
+            dd.onclick = function(ev){
+              ev.stopPropagation();
+              if(dd.__held){ dd.__held = 0; return; }
+              if(picks[fk][arr[gi]]){ delete picks[fk][arr[gi]]; dd.classList.remove('on'); }
+              else{ picks[fk][arr[gi]] = 1; dd.classList.add('on'); }
+              refresh();
+            };
+            armHold(dd, arr[gi]);
+            grid.appendChild(dd); gsel.push(dd);
+          })(g);
+        }
+        row.appendChild(grid);
+        exp.onclick = function(ev){
+          ev.stopPropagation();
+          var open = grid.style.display === 'none';
+          grid.style.display = open ? 'grid' : 'none';
+          strip.style.display = open ? 'none' : 'flex';
+          exp.textContent = open ? 'بستن' : 'پیش‌نمایش';
+        };
+        cb.onclick = function(ev){ ev.stopPropagation(); };
+        cb.onchange = function(){
+          picks[fk] = {};
+          if(cb.checked) addAll(fk);
+          for(var z2=0;z2<arr.length;z2++){
+            if(picks[fk][arr[z2]]) gsel[z2].classList.add('on');
+            else gsel[z2].classList.remove('on');
+          }
+          refresh();
+        };
+        row.onclick = function(){
+          cb.checked = !cb.checked;
+          if(cb.onchange) cb.onchange();
+        };
+        listEl.appendChild(row);
+        rows.push({fk: fk, cb: cb, cnt2: cnt2, row: row});
+      })(i3);
+    }
+    refresh();
+    fold.appendChild(listEl);
+    var btns = document.createElement('div'); btns.className = 'mtfb';
+    var ok = document.createElement('button');
+    ok.type = 'button'; ok.className = 'mtok'; ok.textContent = 'ادامه';
+    ok.onclick = function(){
+      var sel = [];
+      for(var q3=0;q3<flat.length;q3++){
+        var u3 = flat[q3];
+        var f3 = keyBy[u3];
+        if(picks[f3] && picks[f3][u3]) sel.push(u3);
+      }
+      closeAll();
+      if(!sel.length){ alert('هیچ عکسی انتخاب نشد'); return; }
+      showModeMenu(sel);
+    };
+    var no2 = document.createElement('button');
+    no2.type = 'button'; no2.className = 'mtno'; no2.textContent = 'انصراف';
+    no2.onclick = closeAll;
+    btns.appendChild(ok); btns.appendChild(no2);
+    fold.appendChild(btns);
+    (document.documentElement || document.body).appendChild(fold);
+  }
+
+  function showModeMenu(sel, note, linkOnly){
+    closeAll();
+    menu = document.createElement('div'); menu.className = 'mtmenu';
+    if(note){
+      try{
+        var nt = document.createElement('div');
+        nt.style.cssText = 'color:#8a93a8;font-size:11.5px;line-height:1.9;'
+          + 'padding:2px 6px 6px;direction:rtl;text-align:right;max-width:230px;';
+        nt.textContent = note;
+        menu.appendChild(nt);
+      }catch(e){}
+    }
+    var mi1 = document.createElement('button');
+    mi1.type = 'button'; mi1.className = 'mtmi';
+    mi1.textContent = 'استخراج با لینک';
+    mi1.onclick = function(ev){ ev.stopPropagation(); closeAll(); doLinks(sel); };
+    var mi2 = document.createElement('button');
+    mi2.type = 'button'; mi2.className = 'mtmi';
+    mi2.textContent = 'استخراج با دانلود';
+    mi2.onclick = function(ev){
+      ev.stopPropagation(); closeAll();
+      if(linkOnly) doLinks(sel); else doDl(sel);
+    };
+    menu.appendChild(mi2); menu.appendChild(mi1);
+    try{
+      var r = mainBtn.getBoundingClientRect();
+      menu.style.top = (r.bottom + 6) + 'px';
+      menu.style.right = Math.max(6, (window.innerWidth - r.right)) + 'px';
+      (document.documentElement || document.body).appendChild(menu);
+      setTimeout(function(){
+        function off(e){
+          try{ if(menu && !menu.contains(e.target)) closeAll(); }catch(e2){}
+          document.removeEventListener('mousedown', off, true);
+        }
+        document.addEventListener('mousedown', off, true);
+      }, 0);
+    }catch(e){}
+  }
+
+  function doLinks(sel){
+    for(var i=0;i<sel.length;i++){
+      if(String(sel[i]).indexOf('blob:') === 0){
+        alert('این سایت عکس‌ها را داخل مرورگر رمزگشایی می‌کند ' +
+              '(' + sel.length + ' صفحه) — به‌جای لینک، خودکار دانلود می‌کنم');
+        doDl(sel);
+        return;
+      }
+    }
+    cnt.textContent = sel.length + ' عکس — در حالِ انتقال…';
+    try{
+      if(!window.pywebview || !window.pywebview.api ||
+         !window.pywebview.api.onExtract) throw 0;
+      window.pywebview.api.onExtract(JSON.stringify(sel));
+      clearRec();
+      mainBtn.textContent = '▶ شروع ضبط';
+    }catch(e){
+      try{
+        var txt = sel.join('\n');
+        navigator.clipboard.writeText(txt).then(function(){
+          clearRec();
+          mainBtn.textContent = '▶ شروع ضبط';
+          alert('پلِ اپ در دسترس نیست — ' + sel.length +
+                ' لینک کپی شد؛ در فیلدِ ورودیِ اپ بچسبان');
+        }, function(){
+          prompt(sel.length + ' لینک — اینجا کپی کن:', txt);
+        });
+      }catch(e2){
+        alert('خطا در ارسال به اپ: ' + e2);
+      }
+    }
+  }
+
+  function blobToData(b){
+    return new Promise(function(res){
+      try{
+        var go = function(bb){
+          try{
+            var f = new FileReader();
+            f.onload = function(){ res(String(f.result || '')); };
+            f.onerror = function(){ res(''); };
+            f.readAsDataURL(bb);
+          }catch(e){ res(''); }
+        };
+        if(b && String(b.type || '').indexOf('avif') !== -1){
+          try{
+            createImageBitmap(b).then(function(bp){
+              try{
+                var cv = document.createElement('canvas');
+                cv.width = bp.width || 1; cv.height = bp.height || 1;
+                cv.getContext('2d').drawImage(bp, 0, 0);
+                if(cv.toBlob){
+                  cv.toBlob(function(jb){ go(jb || b); }, 'image/jpeg', 0.92);
+                  return;
+                }
+              }catch(e2){}
+              go(b);
+            }).catch(function(){ go(b); });
+            return;
+          }catch(e3){}
+        }
+        go(b);
+      }catch(e){ res(''); }
+    });
+  }
+  function hostData(u){
+    try{
+      if(window.pywebview && window.pywebview.api &&
+         window.pywebview.api.fetchImg){
+        var ref = '';
+        var ck = '';
+        try{ ref = String(location.href || ''); }catch(e){}
+        try{ ck = String(document.cookie || ''); }catch(e){}
+        return window.pywebview.api.fetchImg(String(u), ref, ck).then(function(d){
+          d = (d && String(d).indexOf('data:image') === 0)
+            ? String(d) : '';
+          if(d.indexOf('data:image/avif') !== 0) return d;
+          return new Promise(function(res){
+            try{
+              var im = new Image();
+              im.onload = function(){
+                try{
+                  var cv = document.createElement('canvas');
+                  cv.width = im.naturalWidth || 1;
+                  cv.height = im.naturalHeight || 1;
+                  cv.getContext('2d').drawImage(im, 0, 0);
+                  var dd = cv.toDataURL('image/jpeg', 0.92);
+                  res(dd && dd.indexOf('data:image') === 0 ? dd : d);
+                }catch(e){ res(d); }
+              };
+              im.onerror = function(){ res(d); };
+              im.src = d;
+            }catch(e){ res(d); }
+          });
+        }).catch(function(){ return ''; });
+      }
+    }catch(e){}
+    return Promise.resolve('');
+  }
+  function imgToData(u){
+    return new Promise(function(res){
+      try{
+        function draw(im){
+          try{
+            var cv = document.createElement('canvas');
+            cv.width = im.naturalWidth || 1;
+            cv.height = im.naturalHeight || 1;
+            var ctx = cv.getContext('2d');
+            ctx.drawImage(im, 0, 0);
+            var d = cv.toDataURL('image/jpeg', 0.92);
+            res(d && d.indexOf('data:image') === 0 ? d : '');
+          }catch(e){ res(''); }
+        }
+        var el = findImgEl(u);
+        if(el && el.complete && el.naturalWidth > 0){ draw(el); return; }
+        var im = new Image();
+        im.onload = function(){ draw(im); };
+        im.onerror = function(){ res(''); };
+        im.src = u;
+      }catch(e){ res(''); }
+    });
+  }
+  function grabFetch(u){
+    function viaFetch(opts){
+      return fetch(u, opts).then(function(r){
+        if(!r.ok) return '';
+        return r.blob();
+      }).then(function(b){
+        if(!b) return '';
+        return blobToData(b);
+      });
+    }
+    return viaFetch().then(function(d){
+      if(d && d.indexOf('data:image') === 0) return d;
+      return viaFetch({credentials:'include'});
+    }).then(function(d){
+      if(d && d.indexOf('data:image') === 0) return d;
+      if(String(u).indexOf('blob:') === 0) return imgToData(u);
+      return '';
+    }).then(function(d){
+      if(d && d.indexOf('data:image') === 0) return d;
+      return hostData(u);
+    }).catch(function(){ return hostData(u); });
+  }
+  function grabData(u){
+    var k = String(u).split('#')[0];
+    var b = null;
+    try{
+      if(String(u).indexOf('blob:') === 0){
+        var bb = window.__MT_BLOBS[k];
+        if(bb && bb !== 1) b = bb;
+      }
+    }catch(e){}
+    if(b){
+      return blobToData(b).then(function(d){
+        if(d && d.indexOf('data:image') === 0) return d;
+        return grabFetch(u);
+      });
+    }
+    return grabFetch(u);
+  }
+
+  function doDl(sel){
+    cnt.textContent = '⬇ 0/' + sel.length;
+    var i = 0, ok = 0;
+    function step(){
+      if(i >= sel.length){
+        clearRec();
+        mainBtn.textContent = '▶ شروع ضبط';
+        if(ok === 0){
+          alert('هیچ عکسی دانلود نشد — سایت اجازهٔ دانلود مستقیم نمی‌دهد');
+        }else if(ok < sel.length){
+          alert((sel.length - ok) + ' عکس دانلود نشد — فقط ' + ok + ' تا گرفته شد');
+        }
+        return;
+      }
+      var u = sel[i]; var idx = i; i++;
+      grabData(u).then(function(d){
+        if(d && d.indexOf('data:image') === 0) ok++;
+        try{ window.pywebview.api.onDlOne(idx, sel.length, d || ''); }catch(e){}
+        cnt.textContent = '⬇ ' + (idx+1) + '/' + sel.length + ' — ' + ok + ' ✓';
+        setTimeout(step, 30);
+      }).catch(function(){
+        try{ window.pywebview.api.onDlOne(idx, sel.length, ''); }catch(e){}
+        cnt.textContent = '⬇ ' + (idx+1) + '/' + sel.length + ' — ' + ok + ' ✓';
+        setTimeout(step, 30);
+      });
+    }
+    step();
+  }
+
+  mainBtn.onclick = function(){
+    closeAll();
+    if(!rec){
+      rec = true;
+      try{ sessionStorage.setItem(REC_KEY, '1'); }catch(e){}
+      accClear();
+      cnt.textContent = 'در حال ضبط… صفحه فصل را ورق بزن';
+      try{ location.reload(); }catch(e){}
+      return;
+    }
+    doExtract();
+  };
+
+  box.appendChild(fwd); box.appendChild(back); box.appendChild(url);
+  box.appendChild(goBtn); box.appendChild(mainBtn);
+  box.appendChild(cnt);
+
+  function mount(){
+    try{
+      css();
+      if(box.parentNode !== document.documentElement){
+        try{ if(box.parentNode) box.parentNode.removeChild(box); }catch(e){}
+        document.documentElement.appendChild(box);
+      }
+    }catch(e){}
+  }
+  mount(); setTimeout(mount,300); setTimeout(mount,900); setTimeout(mount,2500);
+  try{
+    var pend = 0;
+    var obs = new MutationObserver(function(ms){
+      for(var i=0;i<ms.length;i++){
+        var m = ms[i];
+        if(!m.removedNodes || !m.removedNodes.length) continue;
+        for(var j=0;j<m.removedNodes.length;j++){
+          var n = m.removedNodes[j];
+          if(n === box || n === st){
+            if(!pend){ pend = 1; setTimeout(function(){ pend = 0; mount(); }, 80); }
+            return;
+          }
+        }
+      }
+    });
+    obs.observe(document.documentElement || document, {childList:true, subtree:true});
+  }catch(e){}
+  setInterval(function(){
+    mount();
+    try{
+      if(document.activeElement !== url && url.value !== location.href)
+        url.value = location.href;
+    }catch(e){}
+  }, 2000);
+  function upd(){
+    try{
+      if(!rec){
+        cnt.textContent = 'اول فصل را باز کن، بعد «شروع ضبط» را بزن';
+        return;
+      }
+      cnt.textContent = '● ' + collectAll().length + ' عکس ضبط شد';
+    }catch(e){}
+  }
+  setTimeout(upd, 400); setTimeout(upd, 1600);
+  setInterval(upd, 5000);
+})();
+"""
+
+
+class _DesktopApi:
+
+    def __init__(self):
+        self._main_win = None
+        self._br_win = None
+        self._last_site = None
+        self._br_fresh = False
+
+    def _br_target(self, raw):
+        s = str(raw or "").strip()
+        lines = [x.strip() for x in s.replace(",", "\n").splitlines()
+                 if x.strip()]
+        fallback = self._last_site or "https://www.google.com"
+        if not lines:
+            return fallback
+        n_http = sum(1 for x in lines
+                     if x.lower().startswith(("http://", "https://")))
+        if n_http >= 2:
+            return fallback
+        u = lines[0]
+        if n_http == 1:
+            path = u.split("?", 1)[0].split("#", 1)[0]
+            if re.search(r"\.(jpe?g|png|webp|gif|avif|bmp|tiff?)$",
+                         path, re.I):
+                return fallback
+            return u
+        if not re.search(r"\s", u) and re.match(
+                r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+(:\d+)?([/?#].*)?$",
+                u):
+            return "https://" + u
+        return ("https://www.google.com/search?q="
+                + urllib.parse.quote_plus(u))
+
+    def openBrowser(self, raw):
+        try:
+            import webview
+            u = self._br_target(raw)
+            try:
+                if self._br_win is not None:
+                    self._br_win.destroy()
+            except Exception:
+                pass
+            self._br_fresh = True
+            self._br_win = webview.create_window(
+                "مرورگر داخلی — استخراج عکس مانهوا", u,
+                width=1150, height=840, min_size=(760, 520),
+                background_color="#060607", js_api=self)
+            self._br_win.events.loaded += self._on_br_loaded
+            self._br_win.events.closed += self._on_br_closed
+        except Exception as e:
+            print(f"[!] مرورگرِ داخلی باز نشد: {e}")
+
+    def _on_br_closed(self):
+        self._br_win = None
+
+    def _on_br_loaded(self):
+        try:
+            if self._br_win is not None:
+                try:
+                    u = self._br_win.get_current_url()
+                except Exception:
+                    u = None
+                if not u:
+                    try:
+                        u = self._br_win.evaluate_js("location.href")
+                    except Exception:
+                        u = None
+                if u and str(u).lower().startswith(("http://", "https://")):
+                    self._last_site = str(u)
+                if self._br_fresh:
+                    self._br_fresh = False
+                    try:
+                        self._br_win.evaluate_js(
+                            "(function(){try{sessionStorage.removeItem('mtRec');"
+                            "sessionStorage.removeItem('mtAcc')}catch(e){}"
+                            "return 1})()")
+                    except Exception:
+                        pass
+                self._br_win.evaluate_js(_MT_BROWSER_WIN_JS)
+        except Exception:
+            pass
+
+    def onExtract(self, payload):
+        try:
+            import json as _j
+            links = None
+            if isinstance(payload, str):
+                s = payload.strip()
+                if s.startswith("["):
+                    try:
+                        links = _j.loads(s)
+                    except Exception:
+                        links = [x for x in s.splitlines() if x.strip()]
+                else:
+                    links = [x for x in s.splitlines() if x.strip()]
+            elif isinstance(payload, (list, tuple)):
+                links = list(payload)
+            text = "\n".join(str(x).strip() for x in (links or [])
+                            if str(x).strip())
+            if not text:
+                return
+            if self._main_win is not None:
+                try:
+                    _n = len([x for x in text.splitlines() if x.strip()])
+                    self._main_win.evaluate_js(
+                        "window.__mtFillLinks && (window.__mtFillLinks(%s),"
+                        " alert('%d لینک عکس در فیلدِ ورودی نشست — "
+                        "«شروع ترجمه» را بزن'));" % (_j.dumps(text), _n))
+                except Exception as e:
+                    print(f"[!] پرکردنِ فیلدِ لینک ناموفق: {e}")
+            try:
+                if self._br_win is not None:
+                    self._br_win.destroy()
+            except Exception:
+                pass
+            self._br_win = None
+        except Exception as e:
+            print(f"[!] استخراجِ مرورگرِ داخلی: خطا — {e}")
+
+    def fetchImg(self, u, ref, cookie=""):
+        try:
+            import base64 as _b64
+            u = str(u or "").strip()
+            ref = str(ref or "").strip()
+            cookie = str(cookie or "").strip()
+            if not u.startswith(("http://", "https://")):
+                return ""
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/125.0.0.0 Safari/537.36"),
+            }
+            if ref:
+                headers["Referer"] = ref
+            if cookie:
+                headers["Cookie"] = cookie
+            r = _APP_HTTP_GET(u, headers=headers, timeout=25)
+            if r.status_code != 200 or not r.content:
+                return ""
+            if len(r.content) > 48 * 1024 * 1024:
+                return ""
+            ct = (r.headers.get("content-type") or "").lower()
+            content = r.content
+            mt = ""
+            if "image/" in ct:
+                mt = ct.split(";")[0].strip()
+            else:
+                if content[:3] == b"\xff\xd8\xff":
+                    mt = "image/jpeg"
+                elif content[:8] == b"\x89PNG\r\n\x1a\n":
+                    mt = "image/png"
+                elif content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+                    mt = "image/webp"
+                elif content[:12] == b"\x00\x00\x00\x0cjP ":
+                    mt = "image/jp2"
+                elif (len(content) >= 12 and content[4:8] == b"ftyp"
+                        and content[8:10] == b"av"):
+                    mt = "image/avif"
+                else:
+                    return ""
+            if not mt.startswith("image/"):
+                return ""
+            b64 = _b64.b64encode(content).decode("ascii")
+            return "data:%s;base64,%s" % (mt, b64)
+        except Exception:
+            return ""
+
+    def onDlOne(self, idx, total, data_url):
+        try:
+            import base64 as _b64
+            import json as _j
+            idx = int(idx or 0)
+            total = int(total or 0)
+            if idx <= 0:
+                try:
+                    shutil.rmtree(os.path.join(WORK_DIR, "browser_dl"),
+                                  ignore_errors=True)
+                except Exception:
+                    pass
+            s = str(data_url or "").strip()
+            if not s.lower().startswith("data:image/"):
+                return
+            head, _, b64 = s.partition(",")
+            try:
+                content = _b64.b64decode(b64)
+            except Exception:
+                return
+            if not content:
+                return
+            if content[:3] == b"GIF":
+                return
+            ext = ".jpg"
+            m = re.search(r"data:image/(jpe?g|png|webp|bmp|avif)", head.lower())
+            if m:
+                ext = "." + ("jpg" if m.group(1) in ("jpg", "jpeg")
+                             else m.group(1))
+            d = os.path.join(WORK_DIR, "browser_dl")
+            os.makedirs(d, exist_ok=True)
+            fp = os.path.join(d, "page_%03d%s" % (idx + 1, ext))
+            with open(fp, "wb") as f:
+                f.write(content)
+            if total > 0 and idx >= total - 1:
+                try:
+                    files = sorted(
+                        os.path.join(d, x) for x in os.listdir(d)
+                        if os.path.isfile(os.path.join(d, x)))
+                except Exception:
+                    files = []
+                if files and self._main_win is not None:
+                    text = "\n".join(files)
+                    try:
+                        self._main_win.evaluate_js(
+                            "window.__mtFillLinks && (window.__mtFillLinks(%s),"
+                            " alert('%d عکس دانلود شد و مسیرشان در فیلدِ"
+                            " ورودی نشست — «شروع ترجمه» را بزن'));"
+                            % (_j.dumps(text), len(files)))
+                    except Exception as e:
+                        print(f"[!] پرکردنِ فیلدِ دانلود ناموفق: {e}")
+                elif not files and self._main_win is not None:
+                    try:
+                        self._main_win.evaluate_js(
+                            "alert('هیچ عکسی دانلود نشد');")
+                    except Exception:
+                        pass
+                try:
+                    if self._br_win is not None:
+                        self._br_win.destroy()
+                except Exception:
+                    pass
+                self._br_win = None
+        except Exception as e:
+            print(f"[!] دانلودِ مرورگرِ داخلی: خطا — {e}")
+
+
+def run_desktop():
+    import socket
+    import time as _t
+    import webbrowser
+
+    _no_proxy_localhost()
+
+    port = int(os.environ.get("MANGA_APP_PORT", "7860") or 7860)
+    url = f"http://127.0.0.1:{port}/?desktop=1"
+
+    def _up() -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return True
+        except Exception:
+            return False
+
+    proc = None
+    if not _up():
+        print("[*] راه‌اندازی سرور رابط وب ...")
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--web"])
+        for _ in range(300):
+            if _up():
+                break
+            _t.sleep(0.2)
+            if proc.poll() is not None:
+                break
+        if not _up():
+            print("[!] سرور وب بالا نیامد")
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            sys.exit(1)
+    print(f"[i] رابط وب آماده: {url}")
+
+    opened_browser = False
+    if not _ensure_webview():
+        webbrowser.open(url)
+        opened_browser = True
+    else:
+        try:
+            import webview
+            _store = os.path.join(WORK_DIR, "webview_profile")
+            try:
+                os.makedirs(_store, exist_ok=True)
+            except Exception:
+                _store = None
+            _start_kw = {"private_mode": False}
+            if _store:
+                _start_kw["storage_path"] = _store
+            _api = _DesktopApi()
+            _api._main_win = webview.create_window(
+                f"{APP_NAME} v{APP_VER}", url,
+                width=1280, height=880,
+                min_size=(980, 640),
+                background_color="#060607",
+                js_api=_api)
+            print("[i] پنجرهٔ دسکتاپ (همان رابط وب) باز شد — با بستن پنجره، برنامه تمام می‌شود")
+            webview.start(**_start_kw)
+        except Exception as e:
+            print(f"[!] پنجرهٔ وب‌ویو ناموفق ({e}) → مرورگر")
+            webbrowser.open(url)
+            opened_browser = True
+
+    if opened_browser:
+        try:
+            if proc is not None:
+                proc.wait()
+            else:
+                while True:
+                    _t.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+    else:
+        try:
+            if proc is not None:
+                proc.terminate()
+        except Exception:
+            pass
+    sys.exit(0)
+
+WEB_CSS = """
+@font-face{font-family:'Mikhak';font-style:normal;font-weight:100 900;
+  src:url('__FONTPFX__/Mikhak-Bold.ttf') format('truetype');
+  font-display:swap}
+
+:root, .gradio-container {
+  --ink-bg: #060607;
+  --ink-surface: #0d0d10;
+  --ink-surface2: #121216;
+  --ink-line: #1f1f24;
+  --ink-text: #e8e6e1;
+  --ink-dim: #97948c;
+  --ink-red: #a855f7;
+  --ink-red-deep: #7e22ce;
+}
+body, .gradio-container, footer, .gradio-container .prose {
+  background: var(--ink-bg) !important; color: var(--ink-text) !important;
+  font-family: 'Mikhak', 'Segoe UI', Tahoma, system-ui, sans-serif !important;
+}
+.gradio-container {
+  background:
+    radial-gradient(ellipse 120% 70% at 50% -10%, rgba(255,74,61,.06), transparent 60%),
+    radial-gradient(rgba(232,230,225,.028) 1px, transparent 1.4px) 0 0 / 14px 14px,
+    #060607 !important;
+}
+.gradio-container { max-width: 880px !important; margin: 0 auto !important; }
+
+.nav {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 10px 16px;
+  background: linear-gradient(180deg, #101014, #0a0a0c);
+  border: 1px solid var(--ink-line);
+  border-radius: 18px; padding: 20px 24px; margin: 6px 0 18px 0;
+  box-shadow: 0 18px 40px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.05);
+  position: relative; overflow: hidden;
+  animation: rise .55s cubic-bezier(.2,.7,.2,1) both;
+}
+.nav::after {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(rgba(232,230,225,.03) 1px, transparent 1.4px) 0 0 / 10px 10px;
+}
+.nav-left { display: flex; align-items: center; gap: 14px; flex: 1 1 auto; min-width: 230px; }
+.stamp {
+  width: 52px; height: 52px; flex: none;
+  background: linear-gradient(145deg, var(--ink-red), var(--ink-red-deep));
+  border-radius: 10px; transform: rotate(-4deg);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 1.7rem; font-weight: 900; color: #fff;
+  box-shadow: 0 6px 18px rgba(224,53,42,.4), inset 0 0 0 2px rgba(255,255,255,.22);
+  font-family: serif;
+}
+.nav-brand { color: var(--ink-text); font-size: 1.3rem; font-weight: 700; line-height: 1.25; white-space: nowrap; }
+.nav-brand b { color: var(--ink-red); font-weight: 900; }
+.nav-sub { display: block; color: var(--ink-dim); font-size: .74rem; font-weight: 400; letter-spacing: .04em; }
+.nav-chips { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.chip {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; font-size: .7rem;
+  background: var(--ink-surface2); border: 1px solid var(--ink-line);
+  color: var(--ink-dim); padding: 4px 11px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.chip::before { content: ''; width: 5px; height: 5px; border-radius: 50%;
+  background: var(--ink-red); box-shadow: 0 0 6px var(--ink-red); }
+
+.stepcard {
+  background: linear-gradient(180deg, var(--ink-surface), #0a0a0c) !important;
+  border: 1px solid var(--ink-line) !important;
+  border-radius: 18px !important; padding: 20px 22px 18px; margin-bottom: 16px;
+  box-shadow: 0 10px 28px rgba(0,0,0,.4);
+  position: relative;
+  animation: rise .55s cubic-bezier(.2,.7,.2,1) both;
+}
+.stepcard:nth-of-type(1) { animation-delay: .06s; }
+.stepcard:nth-of-type(2) { animation-delay: .14s; }
+.stepcard:nth-of-type(3) { animation-delay: .22s; }
+.stepcard:nth-of-type(4) { animation-delay: .3s; }
+@keyframes rise {
+  from { opacity: 0; transform: translateY(14px); }
+  to   { opacity: 1; transform: none; }
+}
+.steptitle {
+  display: flex; align-items: center; gap: 12px;
+  color: var(--ink-text); font-weight: 700; font-size: 1.08rem; margin-bottom: 14px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--ink-line);
+}
+.stepnum {
+  background: linear-gradient(145deg, var(--ink-red), var(--ink-red-deep));
+  color: #fff; width: 30px; height: 30px; border-radius: 8px;
+  transform: rotate(-3deg);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 1rem; font-weight: 900; flex: none;
+  box-shadow: 0 4px 12px rgba(224,53,42,.35), inset 0 0 0 1.5px rgba(255,255,255,.2);
+}
+.hint { color: var(--ink-dim) !important; font-size: .83rem; margin-top: 8px; }
+.hint, .hint *, #manga_cm_info, #manga_cm_info * {
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  max-width: 100% !important;
+}
+#manga_cm_info code, .hint code { white-space: normal !important; }
+
+#manga_out_fmt fieldset > div,
+#manga_out_fmt .wrap {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 6px 10px !important;
+  align-items: center;
+}
+#manga_out_fmt .wrap label {
+  margin: 0 !important; padding: 5px 4px !important;
+  min-height: 38px; justify-content: flex-start !important;
+}
+
+#manga_mode_grid {
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 8px 6px !important;
+  align-items: stretch;
+  margin: 2px 0 10px 0;
+}
+#manga_mode_grid > .form {
+  grid-column: 1 / -1;
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 8px 6px !important;
+  align-items: stretch;
+}
+#manga_mode_grid > * { min-width: 0 !important; }
+#manga_mode_grid > .form > * { min-width: 0 !important; }
+#manga_mode_grid .block { padding: 3px 5px !important; margin: 0 !important; }
+#manga_mode_grid label {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  padding: 4px 1px !important;
+  margin: 0 !important;
+  min-width: 0 !important;
+}
+#manga_mode_grid label > span,
+#manga_mode_grid .label-text {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  overflow-wrap: break-word !important;
+  white-space: normal !important;
+  line-height: 1.6 !important;
+}
+#manga_mode_grid label > button.qbtn {
+  margin: 0 !important;
+  width: 15px !important;
+  height: 15px !important;
+  font-size: 9px !important;
+}
+@media (max-width: 640px) {
+  #manga_mode_grid label {
+    display: grid !important;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center !important;
+    column-gap: 5px !important;
+    row-gap: 4px !important;
+    padding: 6px 2px 5px !important;
+  }
+  #manga_mode_grid label > input[type="checkbox"] { grid-column: 1; grid-row: 1; }
+  #manga_mode_grid label > button.qbtn { grid-column: 2; grid-row: 1; justify-self: end; }
+  #manga_mode_grid label > span,
+  #manga_mode_grid .label-text {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    flex: none !important;
+    font-size: .78rem !important;
+    text-align: right;
+  }
+}
+button.qbtn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 17px; height: 17px; border-radius: 50%;
+  border: 1px solid var(--ink-line); background: var(--ink-surface2);
+  color: var(--ink-dim); font-size: 10px; font-weight: 800; line-height: 1;
+  cursor: pointer; padding: 0; margin: 0 5px; flex: none;
+  vertical-align: middle; font-family: inherit; user-select: none;
+}
+button.qbtn:hover { color: var(--ink-text); border-color: var(--ink-red); }
+button.qbtn:active { transform: scale(.9); }
+div.qtip {
+  position: fixed; z-index: 99999;
+  background: #15151b; border: 1px solid var(--ink-line);
+  color: var(--ink-text); font-size: .8rem; line-height: 1.8;
+  padding: 10px 14px; border-radius: 12px;
+  box-shadow: 0 14px 34px rgba(0,0,0,.65);
+  max-width: min(320px, 86vw);
+  direction: rtl; text-align: right; white-space: normal;
+  animation: rise .25s cubic-bezier(.2,.7,.2,1) both;
+}
+
+div.styler{background:transparent !important;border:none !important;
+  box-shadow:none !important}
+#manga_cm_del_btn{max-width:30px !important;min-width:30px !important;
+  width:30px !important;height:30px !important;min-height:30px !important;
+  max-height:30px !important;
+  flex:none !important;align-self:flex-end !important;
+  background:transparent !important;border:1px solid rgba(255,90,90,.4) !important;
+  border-radius:999px !important;color:#ff7b7b !important;font-size:.8rem !important;
+  line-height:1 !important;padding:0 !important;margin:0 0 16px 0 !important;
+  transition:all .15s ease}
+#manga_cm_del_btn:hover{background:rgba(255,70,70,.18) !important;color:#ff4d4d !important}
+#manga_cm_del_btn:active{transform:scale(.94)}
+#manga_provider_row{flex-wrap:nowrap !important}
+#manga_provider_row > *{min-width:0 !important}
+#manga_token_btn{max-width:30px !important;min-width:30px !important;
+  width:30px !important;height:30px !important;min-height:30px !important;
+  max-height:30px !important;
+  flex:none !important;align-self:flex-end !important;
+  background:transparent !important;border:1px solid rgba(255,210,138,.4) !important;
+  border-radius:999px !important;color:#ffd28a !important;font-size:.95rem !important;
+  line-height:1 !important;padding:0 !important;margin:0 0 16px 0 !important;
+  transition:all .15s ease}
+#manga_token_btn:hover{background:rgba(255,210,138,.14) !important;color:#ffd28a !important}
+#manga_token_btn:active{transform:scale(.94)}
+#manga_api_keys .wrap, #manga_api_keys .input-container{position:relative !important}
+#manga_api_keys input{padding-inline-start:44px !important}
+.manga-eye{position:absolute !important;top:50% !important;
+  inset-inline-start:6px !important;transform:translateY(-50%) !important;
+  width:32px !important;min-width:32px !important;max-width:32px !important;
+  height:32px !important;min-height:32px !important;max-height:32px !important;
+  border-radius:9px !important;background:rgba(255,255,255,.04) !important;
+  border:1px solid rgba(255,255,255,.14) !important;color:#b9b6ad !important;
+  font-size:1rem !important;line-height:1 !important;padding:0 !important;
+  cursor:pointer !important;z-index:6;transition:all .15s ease;
+  box-shadow:none !important;margin:0 !important;flex:none !important}
+.manga-eye.on{color:#ffd28a !important;border-color:rgba(255,210,138,.45) !important}
+.manga-eye:active{transform:translateY(-50%) scale(.93)}
+.manga-hide-channel{display:none !important;visibility:hidden !important;
+  height:0 !important;min-height:0 !important;margin:0 !important;
+  padding:0 !important;border:0 !important;overflow:hidden !important}
+#manga_ais_accounts{margin-top:2px !important}
+#manga_ais_accounts .ais-head{font-size:.78rem;color:var(--ink-dim);
+  margin:2px 0 4px;font-weight:600}
+#manga_ais_accounts .ais-row{display:flex;align-items:center;gap:8px;
+  padding:7px 10px;margin-bottom:5px;border:1px solid var(--ink-line);
+  border-radius:10px;background:rgba(255,255,255,.03);cursor:pointer;
+  transition:all .15s ease;font-size:.85rem}
+#manga_ais_accounts .ais-row:hover{background:rgba(255,255,255,.07)}
+#manga_ais_accounts .ais-row.act{border-color:rgba(255,210,138,.6);
+  background:rgba(255,210,138,.08)}
+#manga_ais_accounts .ais-name{flex:1;color:var(--ink-text);font-weight:600;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;text-align:left}
+#manga_ais_accounts .ais-auth{color:var(--ink-dim);font-size:.7rem;flex:none}
+#manga_ais_accounts .ais-del{flex:none;width:22px;height:22px;display:flex;
+  align-items:center;justify-content:center;border-radius:6px;
+  background:rgba(255,80,80,.12);color:#ff8a8a;font-size:.75rem;cursor:pointer}
+#manga_ais_accounts .ais-del:hover{background:rgba(255,80,80,.3)}
+
+.livehint { color: var(--ink-dim) !important; font-size: .8rem; margin-top: 8px; text-align: center; }
+
+label, span, .prose, p, li { color: var(--ink-dim) !important; }
+span:not(.stepnum):not(.chip) {
+  background: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+label span, label > span:first-child {
+  background: transparent !important;
+  background-image: none !important;
+  color: var(--ink-dim) !important;
+  box-shadow: none !important;
+  font-size: .85rem; font-weight: 500;
+}
+input[type=text], input[type=password], textarea, select {
+  background: #08080a !important; color: var(--ink-text) !important;
+  border-color: var(--ink-line) !important;
+}
+.block, .form, .gr-box, .gr-panel, .gr-group, .gr-form,
+.gradio-group, .wrap.full, .container > .wrap {
+  background: var(--ink-surface) !important; border-color: var(--ink-line) !important;
+}
+.gr-box input, .gr-box textarea, .gr-input, .gr-textbox {
+  background: #08080a !important; color: var(--ink-text) !important;
+}
+.options, .options ul, ul.options, .dropdown-menu, .wrap .options {
+  background: #101014 !important; border-color: var(--ink-line) !important;
+}
+.options li, .options li:hover { background: #101014 !important; color: var(--ink-text) !important; }
+.options li.selected, .options li:hover { background: #1a1114 !important; }
+accordion, .accordion, details {
+  background: var(--ink-surface) !important; border-color: var(--ink-line) !important; color: var(--ink-dim) !important;
+}
+summary { color: var(--ink-dim) !important; }
+input[type=range], input[type=radio], input[type=checkbox] { accent-color: var(--ink-red) !important; }
+input[type=radio], input[type=checkbox] {
+  appearance: auto !important;
+  background-image: none !important;
+  background-color: transparent !important;
+  border: none !important;
+  width: 16px; height: 16px; margin: 0 2px;
+  cursor: pointer;
+}
+input[type=range] {
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  height: 6px !important; border-radius: 4px !important;
+  background: linear-gradient(to right, var(--ink-red) var(--range_progress, 50%),
+              #1f1f24 var(--range_progress, 50%)) !important;
+  border: none !important;
+  cursor: pointer;
+}
+input[type=range]::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, var(--ink-red) var(--range_progress, 50%),
+              #1f1f24 var(--range_progress, 50%)) !important;
+  height: 6px !important; border-radius: 4px !important; border: none !important;
+}
+input[type=range]::-moz-range-track {
+  background: linear-gradient(to right, var(--ink-red) var(--range_progress, 50%),
+              #1f1f24 var(--range_progress, 50%)) !important;
+  height: 6px !important; border-radius: 4px !important; border: none !important;
+}
+input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none !important; appearance: none !important;
+  width: 17px; height: 17px; border-radius: 50%;
+  background: var(--ink-red); border: 2.5px solid #fff;
+  box-shadow: 0 2px 10px rgba(255, 74, 61, .55);
+}
+input[type=number], .gr-box input[type=number] {
+  background: #08080a !important; color: var(--ink-text) !important;
+  border-color: var(--ink-line) !important;
+}
+.gr-checkbox, .gr-radio, .wrap label { background: transparent !important; }
+
+button.primary, .lg.primary, #runbtn {
+  background: linear-gradient(160deg, var(--ink-red), var(--ink-red-deep)) !important;
+  color: #fff !important; border: none !important;
+  font-weight: 700 !important; letter-spacing: .02em;
+  box-shadow: 0 8px 22px rgba(224,53,42,.35), inset 0 1px 0 rgba(255,255,255,.25) !important;
+  transition: transform .12s ease, box-shadow .12s ease, filter .12s ease;
+}
+button.primary:hover, #runbtn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+button.primary:active, #runbtn:active { transform: translateY(1px) scale(.99); }
+button.secondary, .lg.secondary, button.gr-button {
+  background: var(--ink-surface2) !important; color: var(--ink-text) !important;
+  border: 1px solid var(--ink-line) !important;
+}
+button.gr-button:hover { background: #17171c !important; border-color: #2c2c33 !important; }
+#runbtn {
+  font-size: 1.12rem !important; padding: 15px 0 !important;
+  border-radius: 14px !important; margin: 8px 0 12px 0; position: relative; overflow: hidden;
+}
+#runbtn::after {
+  content: ''; position: absolute; inset: 0;
+  background: radial-gradient(rgba(255,255,255,.14) 1px, transparent 1.4px) 0 0 / 9px 9px;
+  opacity: 0; transition: opacity .18s ease; pointer-events: none;
+}
+#runbtn:hover::after { opacity: 1; }
+
+textarea { scrollbar-color: var(--ink-line) #08080a !important; }
+.compact-upload .empty, .compact-upload button {
+  min-height: 48px !important; height: auto !important;
+  padding: 6px 8px !important; font-size: .85rem !important;
+  background: #08080a !important; color: var(--ink-dim) !important;
+  border-color: var(--ink-line) !important;
+}
+.compact-upload .wrap.center, .compact-upload .wrap {
+  padding: 6px 0 !important; min-height: 48px !important;
+  background: transparent !important;
+}
+.compact-upload .empty .icon-wrap { display: none !important; }
+.compact-upload label { position: static !important; margin: 4px 0 !important; }
+
+#manga_ocr_lang .wrap { padding: 2px 0 !important; background: transparent !important; gap: 4px 16px !important; flex-wrap: wrap !important; }
+#manga_ocr_lang label { margin: 0 !important; flex: 0 0 calc(50% - 10px) !important; }
+#manga_ocr_lang .wrap > label:nth-child(1), #manga_ocr_lang .wrap > label:nth-child(2) { padding-top: 2px !important; }
+
+footer { display: none !important; }
+
+#manga_live_log,
+#manga_live_log textarea,
+#manga_live_log.generating,
+.generating #manga_live_log textarea {
+  opacity: 1 !important;
+  filter: none !important;
+  transition: none !important;
+  animation: none !important;
+  color: #e8e6e1 !important;
+  background: #08080a !important;
+  min-height: 220px !important;
+  display: block !important;
+  visibility: visible !important;
+}
+#manga_live_log textarea {
+  -webkit-text-fill-color: #e8e6e1 !important;
+}
+
+.credit {
+  display: flex; gap: 12px; justify-content: center; align-items: center;
+  padding: 6px 0 22px; flex-wrap: wrap;
+}
+.credit img.gh-avatar {
+  width: 22px; height: 22px; border-radius: 50%;
+  object-fit: cover; flex: none;
+  border: 1.5px solid var(--ink-line);
+}
+.credit a {
+  display: inline-flex; align-items: center; gap: 7px;
+  color: var(--ink-dim) !important; text-decoration: none !important;
+  font-size: 13px; border: 1px solid var(--ink-line);
+  padding: 7px 16px; border-radius: 999px; background: #0a0a0d;
+  transition: border-color .2s, color .2s, transform .2s;
+}
+.credit a:hover { color: var(--ink-red) !important; border-color: var(--ink-red);
+                  transform: translateY(-1px); }
+.credit svg { width: 15px; height: 15px; fill: currentColor; flex: none; }
+.credit-reset {
+  display: inline-flex; align-items: center; gap: 7px;
+  color: var(--ink-dim) !important; font-size: 13px !important;
+  border: 1px solid var(--ink-line) !important;
+  padding: 7px 16px !important; border-radius: 999px !important;
+  background: #0a0a0d !important;
+  cursor: pointer; font-family: inherit; min-height: 38px !important;
+  line-height: 1.25 !important;
+  transition: border-color .2s, color .2s, transform .2s;
+}
+.credit-reset:hover { color: var(--ink-red) !important; border-color: var(--ink-red) !important;
+                      transform: translateY(-1px); }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: #060607; }
+::-webkit-scrollbar-thumb { background: #232329; border-radius: 6px; }
+::-webkit-scrollbar-thumb:hover { background: var(--ink-red-deep); }
+::selection { background: var(--ink-red); color: #fff; }
+@media (prefers-reduced-motion: reduce) {
+  .nav, .stepcard { animation: none; }
+}
+
+#manga_test_key {
+  background: linear-gradient(160deg, #16161a, #050506) !important;
+  color: #fff !important;
+  border: none !important;
+  border-radius: 14px !important;
+  font-weight: 800 !important;
+  font-size: 1rem !important;
+  padding: 14px 18px !important;
+  min-height: 52px !important;
+  box-shadow: 0 8px 22px rgba(0,0,0,.45), inset 0 0 0 1.5px rgba(255,255,255,.16) !important;
+  transition: filter .18s ease, transform .18s ease !important;
+}
+#manga_test_key:hover { filter: brightness(1.35); transform: translateY(-1px); }
+#manga_test_key:active { transform: translateY(0); filter: brightness(.9); }
+#manga_test_key span, #manga_test_key div { color: #fff !important; }
+
+#manga_test_key_out textarea {
+  background: #08080a !important;
+  color: #d9d9e0 !important;
+  font-family: 'IBM Plex Mono', monospace !important;
+  font-size: .88rem !important;
+  border: 1px solid rgba(255,255,255,.14) !important;
+  border-radius: 12px !important;
+  direction: rtl !important;
+}
+
+#manga_status_chip {
+  display: none; align-items: center; gap: 9px; flex-wrap: wrap;
+  margin: 2px 0 10px; padding: 9px 16px;
+  background: linear-gradient(180deg, #101014, #0a0a0c);
+  border: 1px solid var(--ink-line); border-radius: 999px;
+  width: fit-content; max-width: 100%;
+  color: var(--ink-text); font-size: .85rem; line-height: 1;
+  box-shadow: 0 4px 14px rgba(0,0,0,.4);
+  animation: rise .35s ease both;
+}
+#manga_status_chip b { color: var(--ink-text); font-weight: 700; }
+#manga_status_chip span { background: transparent !important; box-shadow: none !important; }
+.chip-sep { color: var(--ink-dim) !important; opacity: .55; }
+.chip-dot {
+  width: 9px; height: 9px; border-radius: 50%; flex: none;
+}
+.chip-dot.run  { background: #ffb02e; box-shadow: 0 0 8px #ffb02e; animation: chipPulse 1.15s ease-in-out infinite; }
+.chip-dot.ok   { background: #38c98a; box-shadow: 0 0 8px #38c98a; }
+.chip-dot.err  { background: var(--ink-red); box-shadow: 0 0 8px var(--ink-red); }
+.chip-dot.idle { background: var(--ink-dim); }
+@keyframes chipPulse { 50% { opacity: .3; } }
+
+#manga_prog_row .mprog {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  margin: 10px 0 2px; padding: 11px 16px;
+  background: linear-gradient(180deg, #101014, #0a0a0c);
+  border: 1px solid var(--ink-line); border-radius: 14px;
+  box-shadow: 0 4px 14px rgba(0,0,0,.4);
+  animation: rise .35s ease both;
+}
+#manga_prog_row .mprog-track {
+  flex: 1 1 170px; height: 10px; border-radius: 999px;
+  background: #17171b; overflow: hidden; direction: ltr;
+}
+#manga_prog_row .mprog-fill {
+  height: 100%; border-radius: 999px; min-width: 0;
+  background: linear-gradient(90deg, var(--ink-red), #ff8a5e);
+  transition: width .6s ease;
+}
+#manga_prog_row .mprog-fill.done { background: linear-gradient(90deg, #2e7d4f, #38c98a); }
+#manga_prog_row .mprog-fill.err  { background: linear-gradient(90deg, #a3271e, #ff6a5e); }
+#manga_prog_row .mprog-txt {
+  color: var(--ink-text); font-size: .85rem; font-weight: 600;
+  white-space: nowrap; line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-tools { display: flex; gap: 8px; margin: 0 0 10px; flex-wrap: wrap; }
+.log-tool-btn {
+  background: #121216 !important; color: var(--ink-dim) !important;
+  border: 1px solid var(--ink-line) !important; border-radius: 999px !important;
+  padding: 4px 11px !important; font-size: .72rem !important; cursor: pointer;
+  font-family: inherit; min-height: 28px !important; line-height: 1.25 !important;
+  transition: color .18s, border-color .18s, transform .18s;
+}
+.log-tool-btn:hover { color: var(--ink-red) !important; border-color: var(--ink-red) !important; transform: translateY(-1px); }
+.log-tool-btn:active { transform: translateY(0); }
+
+.support {
+  max-width: 620px; margin: 2px auto 4px; text-align: center;
+}
+.support-toggle {
+  display: inline-flex; align-items: center; gap: 8px;
+  color: var(--ink-dim) !important; text-decoration: none !important;
+  font-size: 13px !important; font-weight: 600;
+  border: 1px solid var(--ink-line) !important;
+  padding: 8px 20px !important; border-radius: 999px !important;
+  background: #0a0a0d !important;
+  cursor: pointer; font-family: inherit; min-height: 38px !important;
+  line-height: 1.25 !important;
+  transition: border-color .2s, color .2s, transform .2s;
+}
+.support-toggle:hover {
+  color: var(--ink-red) !important; border-color: var(--ink-red) !important;
+  transform: translateY(-1px);
+}
+.support-toggle svg {
+  width: 15px; height: 15px; fill: currentColor; flex: none;
+  transition: transform .22s;
+}
+.support.open .support-toggle svg { transform: rotate(180deg); }
+.support-kao { font-size: 1.05rem; font-weight: 400; }
+.support-body {
+  display: none; border: 1px solid var(--ink-line);
+  border-radius: 16px; background: #0a0a0d;
+  padding: 14px 16px 12px; margin-top: 10px;
+}
+.support.open .support-body { display: block; }
+.support-row {
+  display: flex; align-items: center; justify-content: center;
+  gap: 8px; flex-wrap: wrap; margin: 7px 0;
+}
+.support-net {
+  font-size: .72rem; font-weight: 800; color: #fff; letter-spacing: .6px;
+  border-radius: 8px; padding: 5px 11px; flex: none;
+  background: linear-gradient(135deg, #0098ea, #41c7e8);
+}
+.support-row.trx .support-net { background: linear-gradient(135deg, #e84142, #ff7a4d); }
+.support-addr {
+  direction: ltr; unicode-bidi: embed;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .78rem; color: var(--ink-text); background: #121216;
+  border: 1px solid var(--ink-line); border-radius: 10px;
+  padding: 7px 12px; word-break: break-all; line-height: 1.5;
+  user-select: all; cursor: pointer; max-width: 100%;
+  transition: border-color .18s;
+}
+.support-row.ton .support-addr:hover { border-color: #0098ea; }
+.support-row.trx .support-addr:hover { border-color: #e84142; }
+.support-copy {
+  background: #121216 !important; color: var(--ink-dim) !important;
+  border: 1px solid var(--ink-line) !important; border-radius: 10px !important;
+  padding: 6px 13px !important; font-size: .74rem !important; cursor: pointer;
+  font-family: inherit; min-height: 32px !important; flex: none;
+  line-height: 1.25 !important;
+  transition: color .18s, border-color .18s, transform .18s;
+}
+.support-copy:hover, .support-copy.ok {
+  color: #38c98a !important; border-color: #2e7d4f !important; transform: translateY(-1px);
+}
+
+@media (max-width: 620px) {
+  .gradio-container { max-width: 100% !important; }
+  .stepcard { padding: 14px 12px 12px !important; border-radius: 14px !important; }
+  .nav { padding: 14px 12px !important; }
+  .nav-brand { font-size: 1.12rem !important; white-space: normal !important; }
+  #runbtn, #manga_test_key { min-height: 56px !important; font-size: 1.04rem !important; }
+  .stepcard button:not(.log-tool-btn):not(.credit-reset):not(.support-copy):not(.support-toggle) { min-height: 44px !important; }
+  #manga_live_log textarea { font-size: 10.5px !important; max-height: 34vh !important; }
+  #manga_status_chip { font-size: .78rem; padding: 8px 13px; }
+  .credit { gap: 8px; }
+  .credit a { padding: 8px 13px; }
+  .credit-reset { padding: 8px 13px; }
+  .support { padding: 0; }
+  .support-body { padding: 12px 10px 10px; }
+  .support-row { gap: 6px; }
+  .support-addr { font-size: .7rem; padding: 6px 9px; }
+}
+"""
+
+def _detect_codespace() -> bool:
+    if os.environ.get("CODESPACE_NAME"):
+        return True
+    if os.environ.get("MANGA_SHARE", "").strip() in ("1", "true", "yes"):
+        return True
+    try:
+        import socket
+        if socket.gethostname().startswith("codespaces-"):
+            return True
+    except Exception:
+        pass
+    try:
+        with open("/etc/environment", encoding="utf-8") as f:
+            if "CODESPACE_NAME=" in f.read():
+                return True
+    except Exception:
+        pass
+    return False
+
+def _hostname_codespace_name() -> str:
+    try:
+        import socket
+        host = socket.gethostname()
+        if host.startswith("codespaces-"):
+            return host
+    except Exception:
+        pass
+    return ""
+
+def _safe(cls, *args, **kw):
+    while True:
+        try:
+            return cls(*args, **kw)
+        except TypeError as e:
+            mobj = re.search(r"unexpected keyword argument '(\w+)'", str(e))
+            if not mobj or mobj.group(1) not in kw:
+                raise
+            kw.pop(mobj.group(1))
+
+def _gradio_major() -> int:
+    try:
+        import gradio
+        return int(gradio.__version__.split(".")[0])
+    except Exception:
+        return 0
+
+
+_MT_BM_CODE = (
+    "(function(){"
+    "var seen={},picked=[];"
+    "function abs(u){try{var a=document.createElement('a');a.href=u;"
+    "return a.href}catch(e){return null}}"
+    "function qsz(u){"
+    "var m=String(u).match(/[?&](?:type|size|w|h|width|height)=(f?)(\\d{1,4})(?:[_x](\\d{1,4}))?/i);"
+    "if(!m)return 0;"
+    "var a=parseInt(m[2],10)||0;"
+    "var b=parseInt(m[3]||'0',10)||0;"
+    "if(a>0&&b>0)return Math.max(a,b);"
+    "if(m[1]&&a>0)return a;"
+    "return 0}"
+    "function junk(u){"
+    "if(!u)return 1;"
+    "if(u.indexOf('data:')===0)return 1;"
+    "if(u.indexOf('blob:')===0)return 1;"
+    "if(!/^https?:/i.test(u))return 1;"
+    "var b=String(u).split(/[?#]/)[0];"
+    "if(/\\.(svg|ico|gif)$/i.test(b))return 1;"
+    "if(/[-_]\\d{2,4}x\\d{2,4}\\.(jpe?g|png|webp)$/i.test(b))return 1;"
+    "var q=qsz(u);"
+    "if(q>0&&q<=400)return 1;"
+    "if(/(logo|icon|avatar|banner|sprite|favicon|badge|flag|button|emoji|thumb(nail)?s?|placeholder|blank|spacer|transparen|loading|spinner|pixel|profile|rating|share|follow|comment|credits)/i.test(b))return 1;"
+    "if(/(?:^|[^a-z0-9])ads?[._\\/-]/i.test(b))return 1;"
+    "return 0}"
+    "function keyOf(u){"
+    "var b=String(u).split(/[?#]/)[0];"
+    "return b.replace(/[-_]\\d{2,4}x\\d{2,4}\\./i,'.')}"
+    "function add(u){"
+    "try{"
+    "if(!u)return;"
+    "u=abs(String(u).trim());"
+    "if(!u)return;"
+    "if(junk(u))return;"
+    "try{if(u===location.href)return}catch(e){}"
+    "var k=keyOf(u);"
+    "if(Object.prototype.hasOwnProperty.call(seen,k))return;"
+    "seen[k]=1;picked.push(u)"
+    "}catch(e){}}"
+    "function domPass(){"
+    "var els=document.querySelectorAll('img');"
+    "for(var i=0;i<els.length;i++){"
+    "var el=els[i],ok=false,nw=0,nh=0;"
+    "try{ok=!!el.complete&&el.naturalWidth>0;nw=el.naturalWidth||0;nh=el.naturalHeight||0}catch(e){}"
+    "if(!ok)continue;"
+    "if(nw&&nh&&Math.max(nw,nh)<300)continue;"
+    "var u='';"
+    "try{u=el.currentSrc||el.src||''}catch(e){}"
+    "if(u)add(u)"
+    "}"
+    "}"
+    "function resPass(){"
+    "var rs=[];"
+    "try{rs=performance.getEntriesByType('resource')}catch(e){}"
+    "for(var i=0;i<rs.length;i++){"
+    "var en=rs[i]||{};"
+    "var t=String(en.initiatorType||'');"
+    "if(t!=='img'&&t!=='css'&&t!=='link'&&t!=='other'&&t!=='svg'&&t!=='embed'&&t!=='fetch'&&t!=='xmlhttprequest')continue;"
+    "var n=String(en.name||'');"
+    "if(!n)continue;"
+    "var b=n.split(/[?#]/)[0];"
+    "var ext=/\\.(jpe?g|png|webp|avif|bmp|tiff?)$/i.test(b);"
+    "if(!ext){"
+    "if(t==='fetch'||t==='xmlhttprequest')continue;"
+    "if(!/(^|\\/)(pages?|images?|img|media|manga|manhwa|webtoon|chapters?|episodes?|comic|uploads|wp-content|cdn)(\\/|[_\\-.]|$)/i.test(b))continue"
+    "}"
+    "add(n)"
+    "}"
+    "}"
+    "try{"
+    "if(/(^|\\.)mangaplus\\.shueisha\\.co\\.jp$/i.test(location.host)&&location.pathname.indexOf('/viewer/')===0)picked.push(location.href);"
+    "}catch(e){}"
+    "if(!picked.length){"
+    "domPass();resPass()"
+    "}"
+    "if(!picked.length){"
+    "var all=[],good=[],idx=0;"
+    "var els=document.querySelectorAll('img,source');"
+    "for(var i=0;i<els.length;i++){"
+    "var el=els[i],cs=null;"
+    "try{cs=el.currentSrc||el.src||null}catch(e){}"
+    "var c=[cs,el.getAttribute('data-src'),el.getAttribute('data-lazy-src'),el.getAttribute('data-original'),el.getAttribute('data-original-src'),el.getAttribute('data-orig-src'),el.getAttribute('data-lazy'),el.getAttribute('data-url'),el.getAttribute('data-image'),el.getAttribute('data-echo')];"
+    "var ss=el.getAttribute('srcset')||el.getAttribute('data-srcset');"
+    "if(ss){var p=ss.split(','),best='',bw=0;"
+    "for(var k=0;k<p.length;k++){"
+    "var tk=p[k].trim().split(/\\s+/);"
+    "var u0=tk[0]||'';"
+    "var w0=parseInt(String(tk[1]||'').replace(/[^0-9]/g,''),10)||0;"
+    "if(u0&&w0>=bw){bw=w0;best=u0}}"
+    "if(best)c.push(best)}"
+    "if(el.tagName==='SOURCE'&&el.parentNode){"
+    "var pp=el.parentNode.querySelector('img');"
+    "if(pp&&pp.src)c.push(pp.src)}"
+    "var pick=null,pj=1;"
+    "for(var j=0;j<c.length;j++){"
+    "var u=c[j];if(!u)continue;"
+    "u=abs(String(u).trim());"
+    "if(!u||u.indexOf('data:')===0)continue;"
+    "try{if(u===location.href)continue}catch(e2){}"
+    "if(!pick)pick=u;"
+    "if(!junk(u)){pick=u;pj=0;break}}"
+    "if(!pick)continue;"
+    "var w=el.naturalWidth||0,h=el.naturalHeight||0;"
+    "if(w&&h&&Math.max(w,h)<300)continue;"
+    "all.push(pick);"
+    "if(!pj)good.push(pick);"
+    "idx++}"
+    "function dd(list){"
+    "var by={},order=[];"
+    "for(var i=0;i<list.length;i++){"
+    "var u=list[i],k=keyOf(u);"
+    "if(Object.prototype.hasOwnProperty.call(by,k)){"
+    "var o=by[k];"
+    "if(qsz(u)>qsz(o))by[k]=u}"
+    "else{by[k]=u;order.push(k)}}"
+    "var r=[];"
+    "for(var j=0;j<order.length;j++)r.push(by[order[j]]);"
+    "return r}"
+    "var res=dd(good);"
+    "if(!res.length)res=dd(all);"
+    "for(var q3=0;q3<res.length;q3++)picked.push(res[q3]);"
+    "}"
+    "if(!picked.length){alert('__MT_NOLINKS__');return}"
+    "var payload=picked.join('\\n');"
+    "var app='__MTAPP__';"
+    "try{var url=app+'#imgs='+encodeURIComponent(payload);"
+    "if(url.length<=1600000){window.open(url,'_blank');return}}catch(e){}"
+    "try{navigator.clipboard.writeText(payload).then(function(){"
+    "alert('__MT_COPIED__'+picked.length)},function(){prompt('__MT_COPY2__',payload)})"
+    "}catch(e){prompt('__MT_COPY2__',payload)}})();"
+)
+
+
+def _browser_extract_js() -> str:
+    import json as _json
+    tpl = """() => {
+  try {
+    if (!window.__mtLinksInstalled) {
+      window.__mtLinksInstalled = true;
+
+      const hostToggle = () => {
+        try {
+          const pw = !!(window.pywebview && window.pywebview.api
+                       && window.pywebview.api.openBrowser);
+          const wv2 = !!(window.chrome && window.chrome.webview
+                        && window.chrome.webview.postMessage);
+          const andr = /;\\s*wv\\)/i.test(navigator.userAgent || "");
+          const row = document.getElementById('mt_browser_row');
+          if (row) row.style.display = pw ? '' : 'none';
+          const bm = document.querySelector('details.mt-browser');
+          if (bm) bm.style.display = (pw || wv2 || andr || window.__mtWebFab)
+            ? 'none' : '';
+        } catch (e) {}
+      };
+
+      const setVal = (el, val) => {
+        const s = String(val == null ? "" : val);
+        try {
+          const proto = el.tagName === "TEXTAREA"
+            ? window.HTMLTextAreaElement.prototype
+            : window.HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, "value");
+          if (desc && desc.set) desc.set.call(el, s); else el.value = s;
+        } catch (e) { el.value = s; }
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+
+      const findLinksEl = () =>
+        document.querySelector("#manga_inp_path textarea")
+        || document.querySelector('[id*="manga_inp_path"] textarea')
+        || document.querySelector("#manga_inp_path input");
+
+      window.__mtFillLinks = (text) => {
+        try {
+          const el = findLinksEl();
+          if (!el) return false;
+          setVal(el, text);
+          try {
+            const box = document.querySelector(
+              '[id*="manga_inp_path"], #manga_inp_path');
+            if (box) box.scrollIntoView({ behavior: "smooth",
+                                          block: "center" });
+          } catch (e) {}
+          return true;
+        } catch (e) { return false; }
+      };
+
+      window.__mtAppendLinks = (text) => {
+        try {
+          const el = findLinksEl();
+          if (!el) return false;
+          const s = String(text == null ? "" : text).trim();
+          if (!s) return false;
+          const cur = String(el.value || "");
+          setVal(el, cur ? cur + "\\n" + s : s);
+          return true;
+        } catch (e) { return false; }
+      };
+
+      const applyHash = () => {
+        try {
+          const m = (location.hash || "").match(/^#imgs=(.+)$/);
+          if (!m) return;
+          const txt = decodeURIComponent(m[1]);
+          if (!txt) return;
+          if (window.__mtFillLinks(txt)) {
+            try {
+              history.replaceState(null, "",
+                location.pathname + location.search);
+            } catch (e) { location.hash = ""; }
+            try {
+              const n = txt.split(/\\n/).filter(Boolean).length;
+              alert("__MT_FILLED__" + n + "__MT_FILLED2__");
+            } catch (e) {}
+          }
+        } catch (e) {}
+      };
+
+      const buildBmk = () => {
+        try {
+          const a = document.getElementById("mt_bmk");
+          if (!a) return;
+          const code = __BM_CODE__.replace(/__MTAPP__/g, location.origin);
+          try { window.__mtBmCode = code; } catch (e) {}
+          a.setAttribute("href", "javascript:" + encodeURIComponent(code));
+          a.addEventListener("click", (ev) => {
+            ev.preventDefault();
+          });
+        } catch (e) {}
+        try {
+          const btn = document.getElementById("mt_bmk_copy");
+          const done = document.getElementById("mt_bmk_done");
+          if (btn && !btn._mtBound) {
+            btn._mtBound = true;
+            btn.addEventListener("click", async () => {
+              try {
+                const a = document.getElementById("mt_bmk");
+                const code = (a && a.getAttribute("href") || "").trim();
+                if (!code) return;
+                await navigator.clipboard.writeText(code);
+                if (done) {
+                  done.style.display = "inline";
+                  setTimeout(() => { done.style.display = "none"; }, 2200);
+                }
+              } catch (e) {
+                try { prompt("__MT_COPY2__", code); } catch (e2) {}
+              }
+            });
+          }
+        } catch (e) {}
+      };
+
+      window.addEventListener("hashchange", applyHash);
+
+      const installWebBrowser = () => {
+        try {
+          if (window.__mtWebFabInst) return;
+          const neutr = !!(window.neutralino);
+          const pw = !!(window.pywebview && window.pywebview.api
+                       && window.pywebview.api.openBrowser);
+          const wv2 = !!(window.chrome && window.chrome.webview
+                        && window.chrome.webview.postMessage);
+          const andr = /;\\s*wv\\)/i.test(navigator.userAgent || "");
+          if (pw || wv2 || andr) {
+            try {
+              const bm0 = document.querySelector('details.mt-browser');
+              if (bm0) bm0.style.display = 'none';
+            } catch (e) {}
+            return;
+          }
+          if (__WEB_HOST__ && !neutr) return;
+          try {
+            const colab = !!__MT_COLAB__;
+            const lh = String(location.hostname || "");
+            const local = !lh || lh === "localhost" || lh === "127.0.0.1"
+                       || lh === "[::1]" || lh === "0.0.0.0";
+            if (!local && !colab && !neutr) return;
+          } catch (e) {}
+          window.__mtWebFabInst = true;
+          window.__mtWebFab = true;
+          const bm = document.querySelector('details.mt-browser');
+          if (bm) bm.style.display = 'none';
+
+          const toUrl = (t) => {
+            t = String(t || "").trim();
+            if (!t) return "https://www.google.com";
+            if (/^https?:/i.test(t)) return t;
+            if (!/\\s/.test(t) &&
+                /^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+([\\/?#].*)?$/.test(t))
+              return "https://" + t;
+            return "https://www.google.com/search?q=" + encodeURIComponent(t);
+          };
+          const fieldTarget = () => {
+            let t = "";
+            try {
+              const el = document.querySelector("#manga_inp_path textarea")
+                || document.querySelector('[id*="manga_inp_path"] textarea')
+                || document.querySelector("#manga_inp_path input");
+              t = String((el && el.value) || "").trim();
+            } catch (e) {}
+            if (!t) return "https://www.google.com";
+            const parts = t.split(/[\\n,]/).map(s => s.trim()).filter(Boolean);
+            const nLinks = parts.filter(p => /^https?:/i.test(p)).length;
+            if (nLinks > 1 ||
+                /\\.(jpe?g|png|webp|gif|avif|bmp)([?#]|$)/i.test(parts[0])) {
+              let last = "";
+              try { last = localStorage.getItem("mt_last_site") || ""; } catch (e) {}
+              return last || "https://www.google.com";
+            }
+            return toUrl(parts[0]);
+          };
+
+          const css = document.createElement("style");
+          css.textContent = ""
+            + "#mtWebFab{position:fixed;left:16px;bottom:16px;width:52px;"
+            + "height:52px;border-radius:50%;background:#1f2431;"
+            + "border:3px solid #e8590c;cursor:pointer;z-index:2147483000;"
+            + "display:flex;align-items:center;justify-content:center;"
+            + "box-shadow:0 6px 18px rgba(0,0,0,.55);padding:0;"
+            + "transition:transform .15s}"
+            + "#mtWebFab:hover{transform:scale(1.08)}"
+            + "#mtWebFab:active{transform:scale(.95)}"
+            + "#mtWbrOv{position:fixed;top:0;left:0;right:0;bottom:0;"
+            + "z-index:2147483600;background:#000;display:flex;"
+            + "flex-direction:column;direction:rtl;"
+            + "font-family:Tahoma,Arial,sans-serif}"
+            + "#mtWbrBar{display:flex;align-items:center;gap:8px;"
+            + "background:rgba(13,13,16,.97);border-bottom:1px solid #1f1f24;"
+            + "padding:8px 10px;box-sizing:border-box;"
+            + "box-shadow:0 8px 28px rgba(0,0,0,.55);flex:none}"
+            + "#mtWbrBar .u{flex:1;min-width:110px;direction:ltr;text-align:left;"
+            + "background:#1a1f2b;color:#e7ebf3;border:1px solid #273043;"
+            + "border-radius:20px;padding:9px 14px;font-size:13px;outline:none;"
+            + "font-family:inherit}"
+            + "#mtWbrBar .u:focus{border-color:#e8590c}"
+            + "#mtWbrBar button{border:0;cursor:pointer;font-weight:700;"
+            + "font-size:13px;color:#fff;background:#2d3649;border-radius:12px;"
+            + "padding:9px 14px;font-family:inherit;white-space:nowrap}"
+            + "#mtWbrBar .nav{width:42px;flex:0 0 42px;padding:9px 0;"
+            + "text-align:center;font-size:16px;line-height:1}"
+            + "#mtWbrBar .ext{background:linear-gradient(135deg,#ff4a3d,#c9271c)}"
+            + "#mtWbrBar .cls{width:42px;flex:0 0 42px;padding:9px 0;"
+            + "text-align:center;font-size:15px;line-height:1}"
+            + "#mtWbrBar .cnt{color:#97948c;font-size:11.5px;max-width:170px;"
+            + "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"
+            + "flex:0 1 auto}"
+            + "#mtWbrFold{position:fixed;top:50%;left:50%;"
+            + "transform:translate(-50%,-50%);z-index:2147483700;"
+            + "background:linear-gradient(180deg,#171b24,#10141c);"
+            + "border:1px solid #2a3242;"
+            + "border-radius:18px;padding:16px;box-shadow:0 24px 60px rgba(0,0,0,.7);"
+            + "display:flex;flex-direction:column;gap:12px;direction:rtl;"
+            + "font-family:Tahoma,Arial,sans-serif;width:min(640px,94vw);"
+            + "max-height:80vh;box-sizing:border-box}"
+            + "#mtWbrFold .fh{font-weight:800;font-size:15px;color:#e7ebf3;"
+            + "display:flex;align-items:center;gap:8px;padding:0 2px}"
+            + "#mtWbrFold .fh .tt{flex:1;min-width:0}"
+            + "#mtWbrFold .fh .sub{font-weight:400;font-size:11.5px;color:#8a93a8;"
+            + "margin-top:2px}"
+            + "#mtWbrFold .fh .subbtn{border:0;background:#2d3649;color:#c8ceda;"
+            + "font-family:inherit;font-size:11.5px;font-weight:700;"
+            + "border-radius:10px;padding:5px 10px;cursor:pointer;flex:none}"
+            + "#mtWbrFold .fl{overflow:auto;display:flex;flex-direction:column;"
+            + "gap:8px;min-width:0;padding:2px}"
+            + "#mtWbrFold .frow{background:#1a1f2b;border:1px solid #232b3b;"
+            + "border-radius:14px;padding:10px 12px;display:flex;"
+            + "flex-direction:column;gap:8px;cursor:pointer}"
+            + "#mtWbrFold .frow:hover{background:#212839}"
+            + "#mtWbrFold .frow.on{border-color:#e8590c;background:#231d18}"
+            + "#mtWbrFold .frow .top{display:flex;align-items:center;gap:10px}"
+            + "#mtWbrFold .frow input{accent-color:#e8590c;width:17px;height:17px;"
+            + "flex:none}"
+            + "#mtWbrFold .frow .name{flex:1;min-width:0;direction:ltr;"
+            + "text-align:left;color:#e7ebf3;font-size:12.5px;"
+            + "word-break:break-all;line-height:1.6}"
+            + "#mtWbrFold .frow .cnt2{flex:none;background:#2d3649;border-radius:10px;"
+            + "color:#fff;font-size:11.5px;font-weight:700;padding:3px 10px}"
+            + "#mtWbrFold .frow .exp{flex:none;border:0;background:#2d3649;"
+            + "color:#c8ceda;font-family:inherit;font-size:11.5px;font-weight:700;"
+            + "border-radius:10px;padding:5px 10px;cursor:pointer}"
+            + "#mtWbrFold .frow .thumbs{display:flex;gap:6px;overflow:hidden}"
+            + "#mtWbrFold .frow .thumbs .th{width:58px;height:58px;border-radius:10px;"
+            + "background:#232b3b center/cover no-repeat;flex:none;"
+            + "border:1px solid #2a3242}"
+            + "#mtWbrFold .frow .grid{display:grid;"
+            + "grid-template-columns:repeat(auto-fill,minmax(74px,1fr));gap:6px}"
+            + "#mtWbrFold .frow .grid .th{width:100%;aspect-ratio:2/3;"
+            + "border-radius:10px;background:#232b3b center/cover no-repeat;"
+            + "border:2px solid transparent;opacity:.35;"
+            + "transition:opacity .15s,border-color .15s;cursor:pointer;"
+            + "position:relative}"
+            + "#mtWbrFold .frow .grid .th.on{opacity:1;border-color:#e8590c}"
+            + "#mtWbrFold .frow .grid .th .no{position:absolute;bottom:3px;left:3px;"
+            + "background:rgba(0,0,0,.65);color:#fff;font-size:10px;"
+            + "border-radius:6px;padding:1px 5px}"
+            + "#mtWbrFold .fb{display:flex;gap:8px;padding:0 2px}"
+            + "#mtWbrFold .fb button{border:0;cursor:pointer;font-weight:700;"
+            + "font-size:13px;color:#fff;border-radius:10px;padding:10px 18px;"
+            + "font-family:inherit}"
+            + "#mtWbrFold .fok{background:linear-gradient(135deg,#ff4a3d,#c9271c)}"
+            + "#mtWbrFold .fno{background:#2d3649}"
+            + "#mtWbrMode{position:fixed;z-index:2147483700;direction:rtl;"
+            + "background:rgba(20,22,28,.98);border:1px solid #273043;"
+            + "border-radius:14px;padding:8px;box-shadow:0 14px 38px rgba(0,0,0,.6);"
+            + "display:flex;flex-direction:column;gap:6px;"
+            + "font-family:Tahoma,Arial,sans-serif}"
+            + "#mtWbrMode button{background:#1a1f2b;color:#e7ebf3;border:0;"
+            + "cursor:pointer;font-weight:700;font-size:13px;border-radius:10px;"
+            + "padding:11px 18px;text-align:right;font-family:inherit;"
+            + "white-space:nowrap}"
+            + "#mtWbrMode button:hover{background:#2d3649}"
+            + "#mtWbrFr{flex:1;border:0;width:100%;background:#fff}"
+            + "#mtWbrFb{flex:1;overflow:auto;background:#0d0d10;color:#e7ebf3;"
+            + "padding:28px 22px;line-height:2.1;font-size:14.5px;"
+            + "box-sizing:border-box}"
+            + "#mtWbrFb .b{display:inline-block;"
+            + "background:linear-gradient(135deg,#f59e0b,#ea580c);"
+            + "color:#fff;font-weight:800;padding:10px 18px;border-radius:10px;"
+            + "text-decoration:none;cursor:grab;margin:4px}"
+            + "#mtWbrFb .k{background:#2d3649;border:0;color:#fff;"
+            + "font-weight:700;padding:10px 18px;border-radius:10px;"
+            + "cursor:pointer;font-family:inherit;font-size:13.5px;margin:4px}"
+            + "#mtWbrFb .u2{color:#7aa2f7;word-break:break-all;direction:ltr;"
+            + "display:block;font-size:12.5px}";
+          (document.head || document.documentElement).appendChild(css);
+
+          const fab = document.createElement("button");
+          fab.type = "button";
+          fab.id = "mtWebFab";
+          fab.title = "مرورگر داخلی";
+          fab.setAttribute("aria-label", "مرورگر داخلی");
+          fab.innerHTML = "<svg viewBox='0 0 24 24' width='26' height='26' "
+            + "fill='none' stroke='#fff' stroke-width='1.6'>"
+            + "<circle cx='12' cy='12' r='9'/>"
+            + "<ellipse cx='12' cy='12' rx='4.2' ry='9'/>"
+            + "<path d='M3 12h18'/></svg>";
+          document.body.appendChild(fab);
+
+          const openBrowser = () => {
+            try {
+              const old = document.getElementById("mtWbrOv");
+              if (old && old.parentNode) old.parentNode.removeChild(old);
+            } catch (e) {}
+            const start = fieldTarget();
+            const ov = document.createElement("div");
+            ov.id = "mtWbrOv";
+            const bar = document.createElement("div");
+            bar.id = "mtWbrBar";
+            const mk = (cls, txt, title) => {
+              const b = document.createElement("button");
+              b.type = "button";
+              if (cls) b.className = cls;
+              b.textContent = txt;
+              if (title) b.title = title;
+              return b;
+            };
+            const fwd = mk("nav", "\u2192", "جلو");
+            const back = mk("nav", "\u2190", "عقب");
+            const url = document.createElement("input");
+            url.type = "text";
+            url.className = "u";
+            url.placeholder = "جستجو یا آدرس سایت…";
+            url.value = start;
+            const goBtn = mk("", "برو");
+            const mainBtn = mk("ext", "▶ شروع ضبط");
+            const cnt = document.createElement("span");
+            cnt.className = "cnt";
+            cnt.textContent = "…";
+            const clsBtn = mk("cls", "\u2715", "بازگشت به اپ");
+            bar.appendChild(fwd); bar.appendChild(back);
+            bar.appendChild(url); bar.appendChild(goBtn);
+            bar.appendChild(mainBtn);
+            bar.appendChild(cnt);
+            bar.appendChild(clsBtn);
+            const fr = document.createElement("iframe");
+            fr.id = "mtWbrFr";
+            fr.setAttribute("referrerpolicy", "no-referrer-when-downgrade");
+            const fb = document.createElement("div");
+            fb.id = "mtWbrFb";
+            fb.style.display = "none";
+            ov.appendChild(bar); ov.appendChild(fr); ov.appendChild(fb);
+            document.body.appendChild(ov);
+            try { document.body.style.overflow = "hidden"; } catch (e) {}
+
+            const hist = [start];
+            let pos = 0;
+            let rec = false;
+            let acc = [];
+            const accSeen = {};
+            let foldEl = null;
+            let modeEl = null;
+            const mergeAcc = (list) => {
+              try {
+                for (const u of list) {
+                  const k = String(u).split("#")[0];
+                  if (!accSeen[k]) { accSeen[k] = 1; acc.push(u); }
+                }
+              } catch (e) {}
+            };
+            const folderOf = (u) => {
+              if (String(u).indexOf("blob:") === 0) return "blob:";
+              try {
+                const a = document.createElement("a");
+                a.href = u;
+                let p = a.pathname || "/";
+                const c = p.lastIndexOf("/");
+                p = c >= 0 ? p.slice(0, c + 1) : "/";
+                return a.protocol + "//" + a.hostname + p;
+              } catch (e) {
+                return String(u).split("#")[0].split("?")[0];
+              }
+            };
+            const hostOf = (u) => {
+              if (String(u).indexOf("blob:") === 0) return "blob:";
+              try {
+                const a = document.createElement("a");
+                a.href = u;
+                return a.protocol + "//" + a.hostname;
+              } catch (e) {
+                return String(u).split("#")[0].split("?")[0];
+              }
+            };
+            const shortFolder = (f) => {
+              if (f === "blob:") return "درون صفحه (رمزگشایی‌شده)";
+              f = String(f).replace(/^https?:\\/\\//, "");
+              if (f.length > 46) f = f.slice(0, 20) + "…" + f.slice(-24);
+              return f;
+            };
+            const closeFold = () => {
+              try {
+                if (foldEl && foldEl.parentNode)
+                  foldEl.parentNode.removeChild(foldEl);
+              } catch (e) {}
+              foldEl = null;
+            };
+            const closeMode = () => {
+              try {
+                if (modeEl && modeEl.parentNode)
+                  modeEl.parentNode.removeChild(modeEl);
+              } catch (e) {}
+              modeEl = null;
+            };
+            const setCount = (n) => {
+              if (rec) {
+                cnt.textContent = (n > 0)
+                  ? ("● " + n + " عکس ضبط شد")
+                  : "در حال ضبط… صفحه فصل را ورق بزن";
+              } else {
+                cnt.textContent = (n > 0) ? (n + " عکس آماده") : "—";
+              }
+            };
+            const load = (u, push) => {
+              try { if (u && u.indexOf("http") === 0)
+                localStorage.setItem("mt_last_site", u); } catch (e) {}
+              if (push) {
+                hist.splice(pos + 1);
+                hist.push(u); pos = hist.length - 1;
+              }
+              url.value = u;
+              fb.style.display = "none";
+              fr.style.display = "";
+              fr.src = u;
+            };
+            const close = () => {
+              try {
+                const o = document.getElementById("mtWbrOv");
+                if (o && o.parentNode) o.parentNode.removeChild(o);
+              } catch (e) {}
+              try { document.body.style.overflow = ""; } catch (e) {}
+            };
+            const go = () => {
+              const u = toUrl(url.value);
+              if (u) load(u, true);
+            };
+            fwd.addEventListener("click", () => {
+              if (pos < hist.length - 1) { pos++; load(hist[pos], false); }
+            });
+            back.addEventListener("click", () => {
+              if (pos > 0) { pos--; load(hist[pos], false); }
+            });
+            url.addEventListener("keydown", (ev) => {
+              if (ev.key === "Enter" || ev.keyCode === 13) {
+                ev.preventDefault(); go();
+              }
+            });
+            goBtn.addEventListener("click", go);
+            clsBtn.addEventListener("click", close);
+
+            const collectDoc = (d) => {
+              const abs = (u) => {
+                try {
+                  const a = d.createElement("a");
+                  a.href = u;
+                  return a.href;
+                } catch (e) { return null; }
+              };
+              const qsz = (u) => {
+                const m = String(u).match(/[?&](?:type|size|w|h|width|height)=(f?)(\\d{1,4})(?:[_x](\\d{1,4}))?/i);
+                if (!m) return 0;
+                const a = parseInt(m[2], 10) || 0;
+                const b = parseInt(m[3] || "0", 10) || 0;
+                if (a > 0 && b > 0) return Math.max(a, b);
+                if (m[1] && a > 0) return a;
+                return 0;
+              };
+              const junk = (u) => {
+                if (!u) return 1;
+                if (u.indexOf("data:") === 0) return 1;
+                if (u.indexOf("blob:") === 0) return 1;
+                if (!/^https?:/i.test(u)) return 1;
+                const b = String(u).split(/[?#]/)[0];
+                if (/\\.(svg|ico|gif)$/i.test(b)) return 1;
+                if (/[-_]\\d{2,4}x\\d{2,4}\\.(jpe?g|png|webp)$/i.test(b)) return 1;
+                const q = qsz(u);
+                if (q > 0 && q <= 400) return 1;
+                if (/(logo|icon|avatar|banner|sprite|favicon|badge|flag|button|emoji|thumb(nail)?s?|placeholder|blank|spacer|transparen|loading|spinner|pixel|profile|rating|share|follow|comment|credits)/i.test(b)) return 1;
+                if (/(?:^|[^a-z0-9])ads?[._/-]/i.test(b)) return 1;
+                if (/jumpg-assets/i.test(b)) return 1;
+                return 0;
+              };
+              const keyOf = (u) => String(u).split(/[?#]/)[0]
+                .replace(/[-_]\\d{2,4}x\\d{2,4}\\./i, ".");
+              const seen = {}, picked = [];
+              const add = (u) => {
+                try {
+                  if (!u) return;
+                  u = abs(String(u).trim());
+                  if (!u) return;
+                  if (junk(u)) return;
+                  try { if (u === d.location.href) return; } catch (e) {}
+                  const k = keyOf(u);
+                  if (Object.prototype.hasOwnProperty.call(seen, k)) return;
+                  seen[k] = 1; picked.push(u);
+                } catch (e) {}
+              };
+              const domPass = () => {
+                const im2 = d.querySelectorAll("img");
+                for (let i = 0; i < im2.length; i++) {
+                  const el = im2[i];
+                  let ok = false, nw = 0, nh = 0;
+                  try {
+                    ok = !!(el.complete && el.naturalWidth > 0);
+                    nw = el.naturalWidth || 0;
+                    nh = el.naturalHeight || 0;
+                  } catch (e) {}
+                  if (!ok) continue;
+                  if (nw && nh && Math.max(nw, nh) < 300) continue;
+                  let u = "";
+                  try { u = el.currentSrc || el.src || ""; } catch (e) {}
+                  if (u) add(u);
+                }
+              };
+              const resPass = () => {
+                let rs = [];
+                try {
+                  const pw = d.defaultView || window;
+                  rs = pw.performance.getEntriesByType("resource");
+                } catch (e) {}
+                for (let i = 0; i < rs.length; i++) {
+                  const en = rs[i] || {};
+                  const t = String(en.initiatorType || "");
+                  if (t !== "img" && t !== "css" && t !== "link"
+                      && t !== "other" && t !== "svg" && t !== "embed"
+                      && t !== "fetch" && t !== "xmlhttprequest") continue;
+                  const n = String(en.name || "");
+                  if (!n) continue;
+                  const b = n.split(/[?#]/)[0];
+                  const ext = /\\.(jpe?g|png|webp|avif|bmp|tiff?)$/i.test(b);
+                  if (!ext) {
+                    if (t === "fetch" || t === "xmlhttprequest") continue;
+                    if (!/(^|\\/)(pages?|images?|img|media|manga|manhwa|webtoon|chapters?|episodes?|comic|uploads|wp-content|cdn)(\\/|[_\\-.]|$)/i.test(b)) continue;
+                  }
+                  add(n);
+                }
+              };
+              domPass();
+              resPass();
+              if (picked.length) return picked;
+              const all = [], good = [];
+              let idx = 0;
+              const els = d.querySelectorAll("img,source");
+              for (let i = 0; i < els.length; i++) {
+                const el = els[i];
+                let cs = null;
+                try { cs = el.currentSrc || el.src || null; } catch (e) {}
+                const c = [cs, el.getAttribute("data-src"),
+                  el.getAttribute("data-lazy-src"),
+                  el.getAttribute("data-original"),
+                  el.getAttribute("data-original-src"),
+                  el.getAttribute("data-orig-src"),
+                  el.getAttribute("data-lazy"),
+                  el.getAttribute("data-url"),
+                  el.getAttribute("data-image"),
+                  el.getAttribute("data-echo")];
+                const ss = el.getAttribute("srcset")
+                  || el.getAttribute("data-srcset");
+                if (ss) {
+                  const p = ss.split(",");
+                  let best = "", bw = 0;
+                  for (let k = 0; k < p.length; k++) {
+                    const tk = p[k].trim().split(/\\s+/);
+                    const u0 = tk[0] || "";
+                    const w0 = parseInt(String(tk[1] || "")
+                      .replace(/[^0-9]/g, ""), 10) || 0;
+                    if (u0 && w0 >= bw) { bw = w0; best = u0; }
+                  }
+                  if (best) c.push(best);
+                }
+                if (el.tagName === "SOURCE" && el.parentNode) {
+                  const pp = el.parentNode.querySelector("img");
+                  if (pp && pp.src) c.push(pp.src);
+                }
+                let pick = null, pj = 1;
+                for (let j = 0; j < c.length; j++) {
+                  let u = c[j];
+                  if (!u) continue;
+                  u = abs(String(u).trim());
+                  if (!u || u.indexOf("data:") === 0) continue;
+                  try { if (u === d.location.href) continue; } catch (e) {}
+                  if (!pick) pick = u;
+                  if (!junk(u)) { pick = u; pj = 0; break; }
+                }
+                if (!pick) continue;
+                const w = el.naturalWidth || 0, h = el.naturalHeight || 0;
+                if (w && h && Math.max(w, h) < 300) continue;
+                all.push([pick, idx]);
+                if (!pj) good.push([pick, idx]);
+                idx++;
+              }
+              const dd = (list) => {
+                const by = {}, order = [];
+                for (let i = 0; i < list.length; i++) {
+                  const it = list[i], k = keyOf(it[0]);
+                  if (Object.prototype.hasOwnProperty.call(by, k)) {
+                    const o = by[k];
+                    if (qsz(it[0]) > qsz(o[0])) by[k] = it;
+                  } else { by[k] = it; order.push(k); }
+                }
+                const res = [];
+                for (let j = 0; j < order.length; j++)
+                  res.push(by[order[j]][0]);
+                return res;
+              };
+              let out = dd(good);
+              if (!out.length) out = dd(all);
+              return out;
+            };
+
+            const readFrame = () => {
+              try {
+                const d = fr.contentDocument;
+                if (!d) return null;
+                return collectDoc(d);
+              } catch (e) { return null; }
+            };
+
+            const showBlocked = () => {
+              const cur = String(url.value || "");
+              fr.style.display = "none";
+              fb.style.display = "";
+              fb.innerHTML = ""
+                + "<div style='font-weight:800;font-size:16px;"
+                + "margin-bottom:6px'>این سایت اجازه نمی‌دهد عکس‌هایش"
+                + " داخلِ اپ خوانده شود (امنیتِ مرورگر) — یا هنوز لود"
+                + " نشده است.</div>"
+                + "<div>۱) «در مرورگرِ سیستم باز کن» را بزن، کپچا را رد"
+                + " کن و فصلِ دلخواه را باز کن و تا آخرِ صفحه اسکرول"
+                + " کن.</div>"
+                + "<div>۲) نشانکِ نارنجیِ زیر را با ماوس بگیر و در"
+                + " نوارِ نشانک‌های مرورگرت رها کن (موبایل: «کپی نشانک»).</div>"
+                + "<div>۳) روی سایت، روی نشانکِ «استخراج عکس» بزن —"
+                + " لینک‌ها خودکار در فیلدِ ورودی همین اپ می‌نشینند.</div>"
+                + "<div style='margin:12px 0 4px'>"
+                + "<a id='mtWbrBm' href='#' draggable='true' class='b'>"
+                + "🖼 استخراج عکس مانهوا</a>"
+                + "<button type='button' id='mtWbrBmC' class='k'>"
+                + "📋 کپی نشانک</button> "
+                + "<button type='button' id='mtWbrSys' class='k'>"
+                + "🌐 در مرورگرِ سیستم باز کن</button></div>"
+                + "<span class='u2'></span>";
+              try {
+                const code = window.__mtBmCode || "";
+                const bl = fb.querySelector("#mtWbrBm");
+                if (bl && code)
+                  bl.setAttribute("href", "javascript:"
+                    + encodeURIComponent(code));
+                bl.addEventListener("click", (ev) => ev.preventDefault());
+                const bc = fb.querySelector("#mtWbrBmC");
+                bc.addEventListener("click", async () => {
+                  try {
+                    await navigator.clipboard.writeText(code);
+                    bc.textContent = "✔ کپی شد";
+                    setTimeout(() => { bc.textContent = "📋 کپی نشانک"; }, 2000);
+                  } catch (e) {}
+                });
+                const sy = fb.querySelector("#mtWbrSys");
+                sy.addEventListener("click", () => {
+                  try { window.open(cur, "_blank", "noopener"); }
+                  catch (e) {}
+                });
+                fb.querySelector(".u2").textContent = cur;
+              } catch (e) {}
+            };
+
+            const curUrl = () => {
+              try {
+                const w2 = fr.contentWindow;
+                if (w2 && w2.location && w2.location.href)
+                  return String(w2.location.href);
+              } catch (e) {}
+              return String(url.value || "");
+            };
+            const mpViewer = () => {
+              try {
+                const u = curUrl().trim();
+                if (/^https?:\\/\\/([^\\/]+\\.)?mangaplus\\.shueisha\\.co\\.jp\\/viewer\\//i.test(u))
+                  return u;
+              } catch (e) {}
+              return "";
+            };
+            const fillMp = () => {
+              const mp = mpViewer();
+              if (!mp) return false;
+              if (window.__mtFillLinks && window.__mtFillLinks(mp)) {
+                close();
+                try { alert("لینکِ فصلِ مانگاپلاس در فیلدِ ورودی نشست —"
+                  + " موتور خودش عکس‌ها را از API رسمی می‌گیرد —"
+                  + " «شروع ترجمه» را بزن"); } catch (e) {}
+                return true;
+              }
+              return false;
+            };
+
+            mainBtn.addEventListener("click", () => {
+              closeFold(); closeMode();
+              if (!rec) {
+                rec = true;
+                acc = [];
+                for (const k of Object.keys(accSeen)) delete accSeen[k];
+                mainBtn.textContent = "🖼 استخراج";
+                cnt.textContent = "در حال ضبط… صفحه فصل را ورق بزن";
+                try {
+                  const cu = curUrl() || String(url.value || "");
+                  fr.src = "about:blank";
+                  setTimeout(() => { try { fr.src = cu; } catch (e) {} }, 60);
+                } catch (e) {}
+                return;
+              }
+              doExtract();
+            });
+
+            const doExtract = () => {
+              if (fillMp()) return;
+              const page = readFrame();
+              if (page && page.length) mergeAcc(page);
+              if (!acc.length) { showBlocked(); return; }
+              showFolders();
+            };
+
+            const showFolders = () => {
+              closeFold();
+              let folders = {}, order = [];
+              for (const u of acc) {
+                const f = folderOf(u);
+                if (!folders[f]) { folders[f] = []; order.push(f); }
+                folders[f].push(u);
+              }
+              if (order.length > Math.max(8, Math.floor(acc.length * 0.6))) {
+                const byHost = {};
+                order = [];
+                for (const u of acc) {
+                  const h = hostOf(u);
+                  if (!byHost[h]) { byHost[h] = []; order.push(h); }
+                  byHost[h].push(u);
+                }
+                folders = byHost;
+              }
+              order.sort((a, b) => folders[b].length - folders[a].length);
+              const picks = {};
+              order.forEach((fk) => { picks[fk] = new Set(); });
+              const addAll = (fk) => {
+                folders[fk].forEach((u) => picks[fk].add(u));
+              };
+              let anyDefault = false;
+              order.forEach((fk) => {
+                if (folders[fk].length >= 2) { addAll(fk); anyDefault = true; }
+              });
+              if (!anyDefault && order.length) addAll(order[0]);
+              const imgSafe = (u) => String(u).split("'").join("%27");
+              foldEl = document.createElement("div");
+              foldEl.id = "mtWbrFold";
+              const h = document.createElement("div");
+              h.className = "fh";
+              const tt = document.createElement("div");
+              tt.className = "tt";
+              const t1 = document.createElement("div");
+              t1.textContent = "پوشه‌های عکس (" + order.length + ")";
+              const t2 = document.createElement("div");
+              t2.className = "sub";
+              t2.textContent = "با «پیش‌نمایش» عکس‌ها را تک‌تک ببین و انتخاب کن";
+              tt.appendChild(t1); tt.appendChild(t2);
+              h.appendChild(tt);
+              const mkHBtn = (txt, fn) => {
+                const b = document.createElement("button");
+                b.type = "button"; b.className = "subbtn"; b.textContent = txt;
+                b.onclick = (ev) => {
+                  ev.stopPropagation();
+                  order.forEach((fk) => picks[fk].clear());
+                  if (txt === "همه") order.forEach((fk) => addAll(fk));
+                  refresh();
+                };
+                return b;
+              };
+              h.appendChild(mkHBtn("هیچ"));
+              h.appendChild(mkHBtn("همه"));
+              foldEl.appendChild(h);
+              const listEl = document.createElement("div");
+              listEl.className = "fl";
+              const rows = [];
+              const refresh = () => {
+                rows.forEach((r) => {
+                  const n = picks[r.fk].size;
+                  const tot = folders[r.fk].length;
+                  r.cb.checked = n > 0;
+                  r.row.classList.toggle("on", n > 0);
+                  r.cnt2.textContent = (n === tot)
+                    ? (tot + " عکس") : (n + "/" + tot);
+                });
+              };
+              order.forEach((fk) => {
+                const row = document.createElement("div");
+                row.className = "frow";
+                const top = document.createElement("div");
+                top.className = "top";
+                const cb = document.createElement("input");
+                cb.type = "checkbox";
+                const name = document.createElement("div");
+                name.className = "name";
+                name.textContent = "\u200E" + shortFolder(fk);
+                const cnt2 = document.createElement("div");
+                cnt2.className = "cnt2";
+                const exp = document.createElement("button");
+                exp.type = "button"; exp.className = "exp";
+                exp.textContent = "پیش‌نمایش";
+                top.appendChild(cb); top.appendChild(name);
+                top.appendChild(cnt2); top.appendChild(exp);
+                row.appendChild(top);
+                const strip = document.createElement("div");
+                strip.className = "thumbs";
+                folders[fk].slice(0, 4).forEach((u) => {
+                  const d = document.createElement("div");
+                  d.className = "th";
+                  try {
+                    d.style.backgroundImage =
+                      "url('" + imgSafe(u) + "')";
+                  } catch (e) {}
+                  strip.appendChild(d);
+                });
+                row.appendChild(strip);
+                const grid = document.createElement("div");
+                grid.className = "grid";
+                grid.style.display = "none";
+                folders[fk].forEach((u, i) => {
+                  const d = document.createElement("div");
+                  d.className = "th";
+                  try {
+                    d.style.backgroundImage =
+                      "url('" + imgSafe(u) + "')";
+                  } catch (e) {}
+                  const no = document.createElement("span");
+                  no.className = "no"; no.textContent = String(i + 1);
+                  d.appendChild(no);
+                  if (picks[fk].has(u)) d.classList.add("on");
+                  d.addEventListener("click", (ev) => {
+                    ev.stopPropagation();
+                    if (picks[fk].has(u)) {
+                      picks[fk].delete(u); d.classList.remove("on");
+                    } else {
+                      picks[fk].add(u); d.classList.add("on");
+                    }
+                    refresh();
+                  });
+                  grid.appendChild(d);
+                });
+                row.appendChild(grid);
+                const syncGrid = () => {
+                  const ds = grid.querySelectorAll(".th");
+                  folders[fk].forEach((u, i) => {
+                    ds[i].classList.toggle("on", picks[fk].has(u));
+                  });
+                };
+                exp.addEventListener("click", (ev) => {
+                  ev.stopPropagation();
+                  const open = grid.style.display === "none";
+                  grid.style.display = open ? "grid" : "none";
+                  strip.style.display = open ? "none" : "flex";
+                  exp.textContent = open ? "بستن" : "پیش‌نمایش";
+                });
+                cb.addEventListener("click", (ev) => ev.stopPropagation());
+                cb.addEventListener("change", () => {
+                  picks[fk].clear();
+                  if (cb.checked) addAll(fk);
+                  syncGrid();
+                  refresh();
+                });
+                row.addEventListener("click", () => {
+                  cb.checked = !cb.checked;
+                  cb.dispatchEvent(new Event("change"));
+                });
+                listEl.appendChild(row);
+                rows.push({ fk, cb, cnt2, row });
+              });
+              refresh();
+              foldEl.appendChild(listEl);
+              const btns = document.createElement("div");
+              btns.className = "fb";
+              const ok = document.createElement("button");
+              ok.type = "button"; ok.className = "fok";
+              ok.textContent = "ادامه";
+              ok.onclick = () => {
+                let sel = [];
+                order.forEach((fk) => {
+                  folders[fk].forEach((u) => {
+                    if (picks[fk].has(u)) sel.push(u);
+                  });
+                });
+                closeFold();
+                if (!sel.length) {
+                  try { alert("هیچ عکسی انتخاب نشد"); } catch (e) {}
+                  return;
+                }
+                showModeMenu(sel);
+              };
+              const no = document.createElement("button");
+              no.type = "button"; no.className = "fno";
+              no.textContent = "انصراف";
+              no.onclick = () => closeFold();
+              btns.appendChild(ok); btns.appendChild(no);
+              foldEl.appendChild(btns);
+              try { document.body.appendChild(foldEl); } catch (e) {}
+            };
+
+            const showModeMenu = (sel) => {
+              closeMode();
+              modeEl = document.createElement("div");
+              modeEl.id = "mtWbrMode";
+              const mkMi = (txt, fn) => {
+                const b = document.createElement("button");
+                b.type = "button"; b.textContent = txt;
+                b.onclick = (ev) => {
+                  ev.stopPropagation(); closeMode(); fn();
+                };
+                return b;
+              };
+              modeEl.appendChild(mkMi("استخراج با دانلود", () => doDlWeb(sel)));
+              modeEl.appendChild(mkMi("استخراج با لینک", () => doLinksWeb(sel)));
+              try {
+                const r = mainBtn.getBoundingClientRect();
+                modeEl.style.top = (r.bottom + 6) + "px";
+                modeEl.style.right =
+                  Math.max(6, window.innerWidth - r.right) + "px";
+                document.body.appendChild(modeEl);
+                setTimeout(() => {
+                  const off = (e) => {
+                    try {
+                      if (modeEl && !modeEl.contains(e.target)) closeMode();
+                    } catch (e2) {}
+                    document.removeEventListener("mousedown", off, true);
+                  };
+                  document.addEventListener("mousedown", off, true);
+                }, 0);
+              } catch (e) { closeMode(); }
+            };
+
+            const doLinksWeb = (sel) => {
+              for (const u of sel) {
+                if (String(u).indexOf("blob:") === 0) {
+                  try {
+                    alert("این سایت عکس‌ها را داخل مرورگر رمزگشایی می‌کند ("
+                      + sel.length + " صفحه) — به‌جای لینک، خودکار دانلود می‌کنم");
+                  } catch (e) {}
+                  doDlWeb(sel);
+                  return;
+                }
+              }
+              if (window.__mtFillLinks
+                  && window.__mtFillLinks(sel.join("\\n"))) {
+                close();
+                try {
+                  alert(sel.length
+                    + " لینک عکس در فیلدِ ورودی نشست — «شروع ترجمه» را بزن");
+                } catch (e) {}
+              }
+            };
+
+            const doDlWeb = async (sel) => {
+              mainBtn.disabled = true;
+              const items = new Array(sel.length);
+              let dn = 0, ok2 = 0, bad = 0;
+              const upOne = async (fd) => {
+                let r = await fetch("gradio_api/upload",
+                                    { method: "POST", body: fd });
+                if (r.status === 404)
+                  r = await fetch("upload", { method: "POST", body: fd });
+                return r;
+              };
+              const setCnt = (t) => {
+                try { cnt.textContent = t; } catch (e) {}
+              };
+              const pool = async (n, len, worker) => {
+                let next = 0;
+                const run = async () => {
+                  while (next < len) {
+                    const k = next++;
+                    await worker(k);
+                  }
+                };
+                const ws = [];
+                for (let w = 0; w < n && w < len; w++) ws.push(run());
+                await Promise.all(ws);
+              };
+              await pool(3, sel.length, async (k) => {
+                const u = sel[k];
+                try {
+                  let r = await fetch(u);
+                  if (!r || !r.ok)
+                    r = await fetch(u, { credentials: "include" });
+                  if (!r || !r.ok) throw 0;
+                  const b = await r.blob();
+                  items[k] = b;
+                } catch (e) { items[k] = null; }
+                dn++;
+                setCnt("⬇ " + dn + "/" + sel.length);
+              });
+              let up = 0;
+              await pool(3, sel.length, async (k) => {
+                const b = items[k];
+                if (!b) { bad++; return; }
+                try {
+                  let ext = String((b && b.type) || "").split("/")[1] || "";
+                  ext = ext === "jpeg" ? "jpg" : ext;
+                  if (!/^[a-z0-9]{2,5}$/.test(ext)) ext = "jpg";
+                  const fd = new FormData();
+                  fd.append("files", b, "page_" + (k + 1) + "." + ext);
+                  const ur = await upOne(fd);
+                  if (!ur.ok) throw 0;
+                  const a = await ur.json();
+                  if (a && a[0]) { items[k] = String(a[0]); ok2++; }
+                  else throw 0;
+                } catch (e) {
+                  items[k] = sel[k];
+                  bad++;
+                }
+                up++;
+                setCnt("⬆ " + up + "/" + sel.length + " — در حالِ آپلود");
+              });
+              mainBtn.disabled = false;
+              const lines = [];
+              for (let k = 0; k < sel.length; k++) {
+                const it = items[k];
+                lines.push((typeof it === "string") ? it : sel[k]);
+              }
+              const text = lines.join("\\n");
+              if (text && window.__mtFillLinks
+                  && window.__mtFillLinks(text)) {
+                close();
+                try {
+                  alert(ok2 + " عکس دانلود و روی سرور نشست — «شروع ترجمه» را بزن"
+                    + (bad ? " — " + bad + " تا فقط لینک شد"
+                      + " (سرور خودش میگیرد)" : ""));
+                } catch (e) {}
+              } else {
+                try {
+                  alert("دانلودِ مستقیم ممکن نشد — از «استخراج لینک»"
+                    + " استفاده کن (سرور خودش دانلود میکند)");
+                } catch (e) {}
+              }
+            };
+
+            const tick = () => {
+              const out = readFrame();
+              if (out && out.length) mergeAcc(out);
+              if (rec) setCount(acc.length);
+              else setCount(out ? out.length : -1);
+            };
+            setTimeout(tick, 900);
+            setTimeout(tick, 2500);
+            const iv = setInterval(() => {
+              const o = document.getElementById("mtWbrOv");
+              if (!o) { clearInterval(iv); return; }
+              tick();
+            }, 5000);
+
+            fr.addEventListener("load", () => setTimeout(tick, 300));
+            load(start, false);
+            try { url.focus(); url.select(); } catch (e) {}
+          };
+
+          fab.addEventListener("click", openBrowser);
+          try { window.__mtFabEl = fab; } catch (e) {}
+        } catch (e) {}
+      };
+      const reFab = () => {
+        try {
+          if (window.__mtFabEl && !document.getElementById("mtWebFab"))
+            document.body.appendChild(window.__mtFabEl);
+        } catch (e) {}
+      };
+
+      const ready = () => {
+        buildBmk(); applyHash(); hostToggle(); installWebBrowser();
+      };
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", ready);
+      } else { ready(); }
+      setTimeout(applyHash, 700);
+      setTimeout(applyHash, 1800);
+      try { window.addEventListener("pywebviewready", hostToggle); } catch (e) {}
+      setTimeout(hostToggle, 300);
+      setTimeout(hostToggle, 1500);
+      const mo = new MutationObserver(() => {
+        try { buildBmk(); hostToggle(); installWebBrowser(); reFab(); }
+        catch (e) {}
+      });
+      try { mo.observe(document.body, { childList: true, subtree: true }); }
+      catch (e) {}
+    }
+  } catch (e) {}
+  return [];
+}
+"""
+    return (tpl
+            .replace("__BM_CODE__", _json.dumps(_MT_BM_CODE))
+            .replace("__WEB_HOST__",
+                     "true" if _web_host() else "false")
+            .replace("__MT_COLAB__",
+                     "true" if _on_colab() else "false"))
+
+
+def _prov_keys_js() -> str:
+    return """() => {
+  if (window.__mangaProvKeysInit) return [];
+  window.__mangaProvKeysInit = true;
+  const MAP = "manga_prov_keys_v1";
+  const provEl = () => document.querySelector(
+    "#manga_provider_row input, #manga_provider_row select, #manga_provider_row textarea");
+  const keyEl = () => {
+    const root = document.getElementById("manga_api_keys");
+    if (!root) return null;
+    return root.querySelector("input, textarea") || null;
+  };
+  const setVal = (el, s) => {
+    try {
+      const proto = (el.tagName === "TEXTAREA")
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(el, s); else el.value = s;
+    } catch (e) { el.value = s; }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const loadMap = () => {
+    try { return JSON.parse(localStorage.getItem(MAP) || "{}") || {}; }
+    catch (e) { return {}; }
+  };
+  const saveMap = (m) => {
+    try { localStorage.setItem(MAP, JSON.stringify(m)); } catch (e) {}
+  };
+  const curProv = () => {
+    const pe = provEl();
+    return pe ? String(pe.value || "").trim() : "";
+  };
+  if (!window.__mangaLastProv) window.__mangaLastProv = curProv();
+  const onChange = (ev) => {
+    try {
+      const t = ev.target;
+      if (!t || !t.closest || !t.closest("#manga_provider_row")) return;
+      const np = String(t.value || "").trim();
+      const lp = String(window.__mangaLastProv || "").trim();
+      if (!np || np === lp) return;
+      const kel = keyEl();
+      const cur = kel ? String(kel.value || "").trim() : "";
+      const m = loadMap();
+      if ((lp === "gemini" || lp === "custom") && cur && cur !== m[np]) {
+        m[lp] = cur;
+        saveMap(m);
+      }
+      window.__mangaLastProv = np;
+      if ((np === "gemini" || np === "custom") && kel) {
+        const saved = String(m[np] || "").trim();
+        if (saved) setVal(kel, saved);
+        else if (cur && m[lp] === cur) setVal(kel, "");
+      }
+    } catch (e) {}
+  };
+  document.addEventListener("change", onChange, true);
+  const _t0 = Date.now();
+  setInterval(() => {
+    try {
+      if (Date.now() - _t0 < 8000) return;
+      const p = curProv();
+      if (p !== "gemini" && p !== "custom") return;
+      const kel = keyEl();
+      const k = kel ? String(kel.value || "").trim() : "";
+      if (!k) return;
+      const m = loadMap();
+      const other = (p === "gemini") ? "custom" : "gemini";
+      if (m[other] && m[other] === k) return;
+      if (m[p] !== k) { m[p] = k; saveMap(m); }
+    } catch (e) {}
+  }, 4000);
+  [300, 900, 2000, 4000].forEach((t) => setTimeout(() => {
+    if (!window.__mangaLastProv) window.__mangaLastProv = curProv();
+  }, t));
+  return [];
+}
+"""
+
+
+def _dark_js_src() -> str:
+    return """() => {
+  document.body.classList.add('dark');
+  document.documentElement.classList.add('dark');
+  try {
+    if (window.__mangaWakeLockInstalled) return [];
+    window.__mangaWakeLockInstalled = true;
+    window.__mangaWL = null;
+    const isRunning = () => {
+      try {
+        const root = document.getElementById('runbtn');
+        const btn = root ? (root.querySelector('button') || root) : null;
+        const t = (btn && btn.textContent) || '';
+        return (t.indexOf('متوقف') >= 0 || t.indexOf('⏹') >= 0);
+      } catch (e) { return false; }
+    };
+    const req = async () => {
+      try {
+        if (!window.__mangaWL && navigator.wakeLock && navigator.wakeLock.request) {
+          window.__mangaWL = await navigator.wakeLock.request('screen');
+        }
+      } catch (e) {}
+    };
+    const rel = () => {
+      try { if (window.__mangaWL) { window.__mangaWL.release(); } } catch (e) {}
+      window.__mangaWL = null;
+    };
+    setInterval(() => { if (isRunning()) req(); else rel(); }, 4000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && isRunning()) req();
+    });
+  } catch (e) {}
+  window.__mangaUpdateChip = (logText, btnLabel) => {
+    try {
+      const el = document.getElementById('manga_status_chip');
+      if (!el) return;
+      const log = (logText || '').toString();
+      const t = (btnLabel || '').toString();
+      const running = (t.indexOf('متوقف') >= 0 || t.indexOf('⏹') >= 0);
+      const done = (log.indexOf('✅') >= 0 || log.indexOf('تمام شد') >= 0);
+      const err = (log.indexOf('❌') >= 0 || log.indexOf('خطا — کد خروج') >= 0);
+      if (!running && !done && !err &&
+          (!log || log.indexOf('— لاگ بعد') === 0)) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+        return;
+      }
+      let phase = 'شروع';
+      const ph = [
+        [/\\[فاز ۱/, 'فاز ۱ — تشخیص حباب + OCR'],
+        [/\\[فاز ۲/, 'فاز ۲ — ترجمه'],
+        [/\\[فاز ۳/, 'فاز ۳ — ترجمهٔ بافر'],
+        [/\\[فاز ۴/, 'فاز ۴ — پاکسازی + رندر'],
+      ];
+      for (const p of ph) {
+        if (log.lastIndexOf(p[0]) >= 0) phase = p[1];
+      }
+      if (log.indexOf('ذخیرهٔ نهایی') >= 0) phase = 'ذخیرهٔ نهایی';
+      const pages = (log.match(/شروع عملیات جدید/g) || []).length;
+      let state = running ? 'run' : (err ? 'err' : (done ? 'ok' : 'idle'));
+      const stateTxt = running ? 'در حال اجرا' : (err ? 'خطا' : (done ? 'تمام شد' : 'آماده'));
+      let html = '<span class="chip-dot ' + state + '"></span>' +
+        '<b>' + stateTxt + '</b>';
+      html += '<span class="chip-sep">•</span><span>' + phase + '</span>';
+      if (pages > 0) html += '<span class="chip-sep">•</span><span>📄 ' + pages + ' صفحه</span>';
+      el.innerHTML = html;
+      el.style.display = 'flex';
+    } catch (e) {}
+  };
+  try { window.__mangaUpdateChip('', ''); } catch (e) {}
+  try {
+    const copyBtn = document.getElementById('manga_copy_log');
+    if (copyBtn && !copyBtn._bound) {
+      copyBtn._bound = true;
+      copyBtn.addEventListener('click', () => {
+        const ta = document.querySelector('#manga_live_log textarea');
+        const txt = ta ? ta.value : '';
+        const ok = () => {
+          const old = copyBtn.textContent;
+          copyBtn.textContent = '✔ کپی شد';
+          setTimeout(() => { copyBtn.textContent = old; }, 1400);
+        };
+        const fallback = () => {
+          let tmp = null;
+          try {
+            tmp = document.createElement('textarea');
+            tmp.value = txt;
+            tmp.style.position = 'fixed';
+            tmp.style.opacity = '0';
+            document.body.appendChild(tmp);
+            tmp.focus();
+            tmp.select();
+            document.execCommand('copy');
+            tmp.remove();
+            tmp = null;
+          } catch (e) {
+            if (tmp) { try { tmp.remove(); } catch (e2) {} }
+          }
+          ok();
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(ok).catch(fallback);
+        } else {
+          fallback();
+        }
+      });
+    }
+  } catch (e) {}
+  try {
+    const dlLogBtn = document.getElementById('manga_dl_log');
+    if (dlLogBtn && !dlLogBtn._bound) {
+      dlLogBtn._bound = true;
+      dlLogBtn.addEventListener('click', async () => {
+        const mark = (t) => {
+          const old = dlLogBtn.textContent;
+          dlLogBtn.textContent = t;
+          setTimeout(() => { dlLogBtn.textContent = old; }, 1600);
+        };
+        const tools = document.querySelector('.log-tools');
+        const sessdir = tools ? (tools.getAttribute('data-sessdir') || '') : '';
+        let sid = '';
+        try {
+          const el = document.querySelector('#manga_sid textarea')
+            || document.querySelector('[id*="manga_sid"] textarea');
+          sid = ((el && el.value) || '').toString().trim();
+          if (!sid) sid = (localStorage.getItem('manga_sid') || '').trim();
+        } catch (e) {}
+        if (!sessdir || !sid) { mark('✖ لاگی نیست'); return; }
+        const url = '/gradio_api/file=' +
+          encodeURIComponent(sessdir + '/' + sid + '.log').replace(/%2F/g, '/');
+        try {
+          const r = await fetch(url, { method: 'HEAD' });
+          if (!r.ok) { mark('✖ لاگی نیست'); return; }
+        } catch (e) {}
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'manga_log_' + sid.slice(0, 8) + '.txt';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        mark('✔ دانلود شد');
+      });
+    }
+  } catch (e) {}
+  return [];
+}
+"""
+
+def _no_proxy_localhost():
+    hosts = "localhost,127.0.0.1,0.0.0.0,::1"
+    for k in ("NO_PROXY", "no_proxy"):
+        cur = os.environ.get(k, "").strip()
+        parts = [p.strip() for p in cur.split(",") if p.strip()]
+        for h in hosts.split(","):
+            if h not in parts:
+                parts.insert(0, h)
+        os.environ[k] = ",".join(parts)
+    try:
+        import httpx
+        try:
+            httpx._utils.get_environment_proxies.cache_clear()
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+_REFRESH_FAB_JS = """
+() => {
+  try {
+    if (document.getElementById('mtRefreshFab')) return [];
+    var css = document.createElement('style');
+    css.textContent = ""
+      + "#mtRefreshFab{position:fixed;left:16px;bottom:80px;width:46px;"
+      + "height:46px;border-radius:50%;background:rgba(13,13,16,.97);"
+      + "border:2px solid #e8590c;cursor:pointer;z-index:2147483640;"
+      + "display:flex;align-items:center;justify-content:center;"
+      + "box-shadow:0 6px 18px rgba(0,0,0,.55);padding:0;"
+      + "transition:transform .15s}"
+      + "#mtRefreshFab:hover{transform:scale(1.08)}"
+      + "#mtRefreshFab:active{transform:scale(.95)}"
+      + "#mtRefreshFab svg{pointer-events:none}";
+    (document.head || document.documentElement).appendChild(css);
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.id = 'mtRefreshFab';
+    b.title = '\u0631\u0641\u0631\u0634 \u0635\u0641\u062d\u0647';
+    b.setAttribute('aria-label', '\u0631\u0641\u0631\u0634');
+    b.innerHTML = "<svg viewBox='0 0 24 24' width='22' height='22' "
+      + "fill='none' stroke='#fff' stroke-width='2' stroke-linecap='round'>"
+      + "<path d='M21 12a9 9 0 1 1-2.64-6.36'/>"
+      + "<path d='M21 3v6h-6'/></svg>";
+    b.onclick = function() {
+      try {
+        var ov = document.getElementById('mtWbrOv');
+        if (ov) {
+          var fr = document.getElementById('mtWbrFr');
+          if (fr) { var u = fr.src; fr.src = u; }
+          return;
+        }
+        var rd = document.getElementById('mangaReaderOverlay');
+        if (rd) {
+          var rf = rd.querySelector('iframe');
+          if (rf) {
+            try {
+              if (rf.contentWindow && rf.contentWindow.location)
+                rf.contentWindow.location.reload();
+            } catch (e) { rf.src = rf.src; }
+          }
+          return;
+        }
+        var vw = document.getElementById('reader_wrap');
+        if (vw && vw.offsetWidth > 0) {
+          var imgs = vw.querySelectorAll('img');
+          var n = 0;
+          for (var i = 0; i < imgs.length; i++) {
+            var im = imgs[i];
+            var src = im.getAttribute('src') || '';
+            if (src) { im.src = src; n++; }
+          }
+          if (n > 0) return;
+        }
+        location.reload();
+      } catch (e) { location.reload(); }
+    };
+    (document.body || document.documentElement).appendChild(b);
+  } catch (e) {}
+  return [];
+}
+"""
+
+
+BORE_SERVER = (os.environ.get("MANGA_BORE_SERVER") or "bore.pub").strip() or "bore.pub"
+_BORE_LOCK = threading.Lock()
+_BORE = {"url": "", "status": "off", "proc": None, "tee": False,
+         "fail_seen": False, "port": None}
+_BORE_URL_RE = re.compile(r"([a-zA-Z0-9][a-zA-Z0-9.\-]*\.[a-zA-Z]{2,}):(\d{2,5})")
+_BORE_IP_RE = re.compile(r"((?:\d{1,3}\.){3}\d{1,3}):(\d{2,5})")
+_BORE_API = "https://api.github.com/repos/ekzhang/bore/releases/latest"
+_BORE_TAG_FALLBACK = "v0.6.0"
+
+_SHARE_FAIL_PATTERNS = re.compile(
+    r"(could\s+not\s+create\s+share\s+link"
+    r"|login\s+to\s+server\s+failed"
+    r"|certificate\s+has\s+expired\s+or\s+is\s+not\s+yet\s+valid"
+    r"|certificate\s+is\s+not\s+yet\s+valid"
+    r"|status\.gradio\.app"
+    r"|share\s+link\s+.{0,60}(fail|error|unavailable))",
+    re.I)
+
+
+class _TunnelTee:
+    def __init__(self, stream):
+        self._stream = stream
+        self._lock = threading.Lock()
+        self._buf = ""
+        try:
+            self.encoding = getattr(stream, "encoding", None) or "utf-8"
+        except Exception:
+            self.encoding = "utf-8"
+        try:
+            self.errors = getattr(stream, "errors", None) or "replace"
+        except Exception:
+            self.errors = "replace"
+
+    def write(self, data):
+        try:
+            self._stream.write(data)
+        except Exception:
+            pass
+        try:
+            n = len(data)
+        except Exception:
+            n = 0
+        lines = []
+        try:
+            if isinstance(data, bytes):
+                data = data.decode("utf-8", "replace")
+            with self._lock:
+                self._buf += str(data)
+                while "\n" in self._buf:
+                    _line, self._buf = self._buf.split("\n", 1)
+                    lines.append(_line)
+        except Exception:
+            pass
+        for _line in lines:
+            _bore_fail_scan(_line)
+        return n
+
+    def writelines(self, seq):
+        for _s in seq:
+            self.write(_s)
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        try:
+            return bool(self._stream.isatty())
+        except Exception:
+            return False
+
+    def fileno(self):
+        return self._stream.fileno()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _bore_fail_scan(line):
+    try:
+        if not line:
+            return
+        with _BORE_LOCK:
+            if not _BORE.get("tee") or _BORE.get("fail_seen"):
+                return
+            port = _BORE.get("port")
+        if port is None:
+            return
+        if not _SHARE_FAIL_PATTERNS.search(line):
+            return
+        with _BORE_LOCK:
+            _BORE["fail_seen"] = True
+        if _bore_mode() == "off":
+            return
+        threading.Thread(target=_bore_trigger, args=(int(port),),
+                         name="mt-bore-now", daemon=True).start()
+    except Exception:
+        pass
+
+
+def _bore_trigger(port):
+    try:
+        print()
+        print("[!] خطایِ لینکِ عمومیِ گرادیو دیده شد → تونلِ bore همین حالا روشن می‌شود …")
+    except Exception:
+        pass
+    try:
+        _bore_start(port, force=True)
+    except Exception as e:
+        try:
+            print(f"[bore] {e}")
+        except Exception:
+            pass
+
+
+def _bore_install_tee(port, log=print):
+    with _BORE_LOCK:
+        if _BORE.get("tee"):
+            return
+        _BORE["tee"] = True
+        try:
+            _BORE["port"] = int(port)
+        except Exception:
+            _BORE["port"] = None
+    for _name in ("stdout", "stderr"):
+        try:
+            _cur = getattr(sys, _name, None)
+            if _cur is None or isinstance(_cur, _TunnelTee):
+                continue
+            setattr(sys, _name, _TunnelTee(_cur))
+        except Exception:
+            pass
+    try:
+        import logging
+
+        class _ShareFailHandler(logging.Handler):
+            _mt_share_watch = True
+
+            def emit(self, record):
+                try:
+                    _bore_fail_scan(record.getMessage())
+                except Exception:
+                    pass
+
+        _root = logging.getLogger()
+        if not any(getattr(_h, "_mt_share_watch", False)
+                   for _h in _root.handlers):
+            _root.addHandler(_ShareFailHandler())
+    except Exception:
+        pass
+
+
+def _bore_mode():
+    m = (os.environ.get("MANGA_BORE") or "").strip().lower()
+    if m in ("0", "off", "no", "false", "disable", "disabled"):
+        return "off"
+    if m in ("1", "on", "yes", "true", "force"):
+        return "on"
+    return "auto"
+
+
+def _bore_targets():
+    try:
+        import platform
+        sysname = (platform.system() or "").lower()
+        mach = (platform.machine() or "").lower()
+    except Exception:
+        return None
+    if sysname == "windows":
+        if mach in ("amd64", "x86_64", "x64"):
+            return ("x86_64-pc-windows-msvc",)
+        if mach in ("i386", "i686", "x86"):
+            return ("i686-pc-windows-msvc",)
+        if mach in ("arm64", "aarch64"):
+            return ("aarch64-pc-windows-msvc",)
+        return None
+    if sysname == "darwin":
+        if mach in ("arm64", "aarch64"):
+            return ("aarch64-apple-darwin",)
+        return ("x86_64-apple-darwin",)
+    if sysname in ("linux", ""):
+        if mach in ("x86_64", "amd64"):
+            return ("x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu")
+        if mach in ("aarch64", "arm64"):
+            return ("aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu")
+        if mach.startswith("armv7"):
+            return ("armv7-unknown-linux-musleabihf", "armv7-unknown-linux-gnueabihf")
+        if mach in ("arm", "armv6", "armv6l", "armv8l"):
+            return ("arm-unknown-linux-musleabi", "arm-unknown-linux-gnueabi")
+        if mach in ("i386", "i686"):
+            return ("i686-unknown-linux-musl",)
+        return None
+    return None
+
+
+def _bore_cache_dir():
+    d = os.path.join(os.path.expanduser("~"), ".cache", "manga_bore")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def _bore_find_local():
+    for name in ("bore", "bore.exe"):
+        p = os.path.join(os.getcwd(), name)
+        if os.path.isfile(p):
+            return p
+    try:
+        return shutil.which("bore")
+    except Exception:
+        return None
+
+
+def _bore_get_binary(log=print):
+    p = _bore_find_local()
+    if p:
+        return p
+    targets = _bore_targets()
+    if not targets:
+        log("[bore] برایِ این سیستم باینریِ bore منتشر نشده — تونل در دسترس نیست.")
+        return None
+    exe_name = "bore.exe" if os.name == "nt" else "bore"
+    cache = _bore_cache_dir()
+    for t in targets:
+        cand = os.path.join(cache, t, exe_name)
+        if os.path.isfile(cand):
+            return cand
+    pairs = []
+    try:
+        req = urllib.request.Request(
+            _BORE_API, headers={"User-Agent": "manga-app-bore",
+                                "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            info = json.loads(r.read().decode("utf-8", "replace") or "{}")
+        for a in (info.get("assets") or []):
+            name = (a.get("name") or "").lower()
+            url = a.get("browser_download_url") or ""
+            if name and url:
+                pairs.append((name, url))
+    except Exception as e:
+        log(f"[bore] فهرستِ ریلیزها از گیت‌هاب نیامد ({e}) — تلاش با نسخهٔ مشخص…")
+    for t in targets:
+        ext = ".zip" if ("windows" in t or "msvc" in t) else ".tar.gz"
+        url = None
+        for name, u in pairs:
+            if name.endswith(f"-{t}{ext}") or name.endswith(f"-{t}.zip"):
+                url = u
+                break
+        if not url:
+            url = (f"https://github.com/ekzhang/bore/releases/download/"
+                   f"{_BORE_TAG_FALLBACK}/bore-{_BORE_TAG_FALLBACK}-{t}{ext}")
+        dest = os.path.join(cache, t)
+        try:
+            os.makedirs(dest, exist_ok=True)
+            log(f"[bore] دانلودِ باینریِ سازگار با همین سیستم ({t}) …")
+            req = urllib.request.Request(url, headers={"User-Agent": "manga-app-bore"})
+            with urllib.request.urlopen(req, timeout=90) as r:
+                blob = r.read()
+            import io
+            if url.lower().endswith(".zip"):
+                import zipfile
+                with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                    z.extractall(dest)
+            else:
+                import tarfile
+                with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as tf:
+                    try:
+                        tf.extractall(dest, filter="data")
+                    except TypeError:
+                        tf.extractall(dest)
+            exe = None
+            for root, _dirs, files in os.walk(dest):
+                if exe_name in files:
+                    exe = os.path.join(root, exe_name)
+                    break
+            if not exe:
+                log(f"[bore] در بستهٔ دانلودشده «{exe_name}» پیدا نشد.")
+                continue
+            if os.name != "nt":
+                try:
+                    os.chmod(exe, 0o755)
+                except Exception:
+                    pass
+            log(f"[+] bore برایِ همین سیستم نصب شد: {exe}")
+            return exe
+        except Exception as e:
+            log(f"[bore] دانلود/نصب نیامد ({t}): {e}")
+            continue
+    return None
+
+
+def _bore_reader(proc, log=print):
+    server_host = BORE_SERVER.split("/")[0].split(":")[0].lower()
+    try:
+        for line in proc.stdout:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            try:
+                log(f"[bore] {line}")
+            except Exception:
+                pass
+            m = _BORE_URL_RE.search(line) or _BORE_IP_RE.search(line)
+            if not m:
+                continue
+            host = (m.group(1) or "").lower()
+            if host and (host == server_host
+                         or host.endswith("." + server_host)
+                         or server_host.endswith("." + host)):
+                with _BORE_LOCK:
+                    _BORE["url"] = f"http://{m.group(1)}:{m.group(2)}"
+                    _BORE["status"] = "running"
+                log(f"[+] 🔗 تونلِ bore آماده است — ورود: {_BORE['url']}")
+    except Exception:
+        pass
+    finally:
+        with _BORE_LOCK:
+            if not _BORE["url"]:
+                _BORE["status"] = "failed"
+
+
+def _bore_start(port, log=print, force=False):
+    with _BORE_LOCK:
+        if _BORE["proc"] is not None and _BORE["proc"].poll() is None:
+            return _BORE["url"] or None
+        if _BORE["status"] == "failed" and not force:
+            return None
+        _BORE["status"] = "starting"
+    exe = _bore_get_binary(log=log)
+    if not exe:
+        with _BORE_LOCK:
+            _BORE["status"] = "failed"
+        log("[bore] تونل ساخته نشد — بی‌درنگ ادامه می‌دهیم بدونِ تونل.")
+        return None
+    try:
+        proc = subprocess.Popen(
+            [exe, "local", str(port), "--to", BORE_SERVER],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1,
+            cwd=os.path.dirname(exe) or None)
+    except Exception as e:
+        log(f"[bore] اجرا نشد: {e}")
+        with _BORE_LOCK:
+            _BORE["status"] = "failed"
+        return None
+    with _BORE_LOCK:
+        _BORE["proc"] = proc
+    threading.Thread(target=_bore_reader, args=(proc, log), daemon=True,
+                     name="mt-bore-reader").start()
+    url = ""
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        with _BORE_LOCK:
+            url = _BORE["url"]
+            if _BORE["status"] == "failed":
+                break
+        if url:
+            break
+        time.sleep(0.5)
+    if url:
+        log("")
+        log("═" * 58)
+        log(f"  🔗 ورود به اپ از بیرون (تونلِ bore): {url}")
+        log("═" * 58)
+        log("")
+        return url
+    log("[bore] سرورِ تونل جواب نداد؛ اگر دیرتر وصل شد، لینک در اپ ظاهر می‌شود.")
+    return None
+
+
+def _bore_alive(port, timeout=6):
+    import urllib.error
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        opener.open(f"http://127.0.0.1:{port}/", timeout=timeout)
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except Exception:
+        return False
+
+
+def _bore_watch(demo, port, asked_share, log=print):
+    mode = _bore_mode()
+    if mode == "off":
+        return
+    _bore_install_tee(port, log=log)
+
+    def work():
+        try:
+            if mode == "on":
+                _bore_start(port, log=log, force=True)
+                return
+            alive = False
+            deadline = time.time() + 90
+            while time.time() < deadline:
+                if _bore_alive(port):
+                    alive = True
+                    break
+                time.sleep(2)
+            if not alive:
+                log("[bore] سرورِ محلی پاسخ نداد — تونل فقط با خطایِ لاگ روشن می‌شود.")
+                return
+            with _BORE_LOCK:
+                if _BORE.get("fail_seen") or _BORE.get("url"):
+                    return
+            if not asked_share:
+                return
+            for _ in range(12):
+                try:
+                    su = getattr(demo, "share_url", None)
+                except Exception:
+                    su = None
+                if su:
+                    log(f"[i] لینکِ عمومیِ گرادیو: {su}")
+                    return
+                with _BORE_LOCK:
+                    if _BORE.get("fail_seen"):
+                        return
+                time.sleep(5)
+            log("[!] لینکِ عمومیِ گرادیو نیامد → ساختِ تونلِ bore …")
+            _bore_start(port, log=log, force=True)
+        except Exception as e:
+            try:
+                log(f"[bore] {e}")
+            except Exception:
+                pass
+
+    threading.Thread(target=work, daemon=True, name="mt-bore-watch").start()
+
+
+def _bore_banner_value():
+    with _BORE_LOCK:
+        url, status = _BORE["url"], _BORE["status"]
+    if not url and status != "starting":
+        return ""
+    box = ("margin:10px 0 2px;border:1px solid rgba(232,89,12,.5);"
+           "border-radius:12px;background:rgba(232,89,12,.09);"
+           "padding:10px 14px;font-size:.95em;line-height:2;"
+           "direction:rtl;text-align:right")
+    if url:
+        return (
+            f'<div style="{box}">'
+            f'<div>🔗 <b>{TX("app.bore_title", "ورودِ جایگزین (تونلِ bore):")}</b> '
+            f'<a href="{url}" target="_blank" rel="noopener" '
+            f'style="color:#e8590c;font-weight:800;text-decoration:underline;'
+            f'word-break:break-all">{url}</a></div>'
+            f'<div style="opacity:.82;font-size:.9em">'
+            f'{TX("app.bore_hint", "اگر صفحهٔ گرادیو برایتان باز نمی‌شود، این لینک را در مرورگر (یا گوشی) باز کنید.")}'
+            f'</div></div>')
+    return (
+        f'<div style="{box}">⏳ '
+        f'{TX("app.bore_wait", "در حال ساختنِ تونلِ جایگزینِ bore …")} '
+        f'<span style="opacity:.8;font-size:.9em">'
+        f'{TX("app.bore_wait2", "(اگر سایتِ میزبان گرادیو را سد کرده باشد، لینکِ ورود همین‌جا ظاهر می‌شود)")}'
+        f'</span></div>')
+
+
+def run_web():
+    try:
+        purge_web_secrets()
+    except Exception:
+        pass
+
+    _no_proxy_localhost()
+    os.environ["GRADIO_ALLOWED_PATHS"] = os.pathsep.join(
+        {str(WORK_DIR), str(OUT_DIR), str(UPLOAD_DIR), str(FONT_DIR), str(HERE)})
+    os.environ.setdefault("GRADIO_ANALYTICS_CACHE_FREQUENCY", "1000000000")
+    try:
+        import gradio  
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "gradio"])
+    import gradio as gr
+    try:
+        from gradio import queueing as _q
+        _q.Queue.compute_analytics_summary = (
+            lambda self, records: self.cached_event_analytics_summary)
+    except Exception:
+        pass
+
+    cfg = load_config()
+    print("[*] بررسی فونت‌های لحن…")
+    try:
+        n = download_fonts()
+        print(f"[+] {n} فونت دانلود شد.")
+    except Exception as e:
+        print(f"[!] فونت‌ها: {e}")
+
+    def natural_key(s):
+        return [int(t) if t.isdigit() else t.lower()
+                for t in re.split(r"(\d+)", s)]
+
+    def _dl_label(path: str) -> str:
+        try:
+            if path and os.path.isfile(path):
+                return f"⬇ دانلود ({human_size(os.path.getsize(path))})"
+        except Exception:
+            pass
+        return "⬇ دانلود"
+
+    _LIVE_READER_TMPL = r"""<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>نمایش</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:#000;color:#e8e6e1;font-family:system-ui,-apple-system,sans-serif;overscroll-behavior-y:contain;-webkit-user-select:none;user-select:none;touch-action:pan-y}
+.bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:9px 12px;background:#0c0c0e;border-bottom:1px solid #232326;direction:rtl;position:sticky;top:0;z-index:10;transform:translateZ(0);backface-visibility:hidden;will-change:transform}
+.dot{width:9px;height:9px;border-radius:50%;background:#ff4a3d;animation:p 1.2s infinite;flex:none}
+.dot.off{background:#2e7d4f;animation:none}
+@keyframes p{0%,100%{opacity:1}50%{opacity:.25}}
+.t{flex:1;color:#97948c;font-size:.82rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.n{color:#fff;background:#ff4a3d;border-radius:999px;padding:3px 11px;font-size:.8rem;font-weight:700;font-variant-numeric:tabular-nums;flex:none}
+.n.done{background:#2e7d4f}
+.zbtn{background:#161619;color:#e8e6e1;border:1px solid #2a2a2e;border-radius:8px;padding:7px 11px;font-size:.85rem;cursor:pointer;font-family:inherit;flex:none;min-height:36px;min-width:36px}
+.zbtn:active{background:#2a2a30}
+.zv{color:#97948c;font-size:.78rem;min-width:42px;text-align:center;flex:none;font-variant-numeric:tabular-nums}
+#vport{width:100%;overflow-x:clip}
+#wrap{max-width:min(100%,900px);margin:0 auto;width:100%}
+.c{position:relative;width:100%}
+.c.hide{display:none}
+.c img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none;pointer-events:none}
+.slotw{width:100%}
+.slotw img{background:#0b0b0d}
+.dslot{position:relative;width:100%}
+.dslot>img{display:block;width:100%;height:auto}
+.dslot>svg.dovl{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;display:block}
+.c.no-det .g-det{display:none}
+.c.no-pdet .g-pdet{display:none}
+.c.no-rec .g-rec{display:none}
+.ph{width:100%;aspect-ratio:2/3;background:linear-gradient(100deg,#101012 40%,#17171a 50%,#101012 60%);background-size:200% 100%;animation:sh 1.6s infinite;border-radius:10px;margin:0 0 10px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:#5d5b55;font-size:.8rem}
+@keyframes sh{0%{background-position:120% 0}100%{background-position:-80% 0}}
+.sp{width:26px;height:26px;border-radius:50%;border:3px solid #26262a;border-top-color:#ff4a3d;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.hint{padding:16px;text-align:center;color:#6b6963;font-size:.85rem}
+.pbar{position:fixed;bottom:0;left:0;right:0;height:4px;background:#1a1a1c;z-index:4}
+.pfill{height:100%;width:0;background:linear-gradient(90deg,#ff4a3d,#ff8a5e)}
+.plab{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);background:rgba(10,10,12,.85);border:1px solid #2a2a2e;color:#ffcf9e;border-radius:9px;padding:2px 10px;font-size:.68rem;font-variant-numeric:tabular-nums;z-index:5;pointer-events:none;white-space:nowrap;direction:rtl}
+#fab{position:fixed;z-index:80;left:18px;bottom:26px;width:60px;height:60px;border-radius:50%;background:#161619;border:2px solid #ff4a3d;color:#fff;font-family:inherit;font-size:.82rem;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center;touch-action:none;box-shadow:0 6px 20px rgba(0,0,0,.6);-webkit-tap-highlight-color:transparent;user-select:none}
+#fab:active{transform:scale(.93)}
+#fab.open{background:#2c1210;color:#ffb3ab;font-size:1.2rem}
+.fbtn{position:fixed;z-index:79;width:58px;height:58px;border-radius:50%;background:#1c1c20;border:2px solid #2e2e33;color:#e8e6e1;font-family:inherit;font-size:.6rem;font-weight:700;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;touch-action:manipulation;-webkit-tap-highlight-color:transparent;box-shadow:0 4px 14px rgba(0,0,0,.55);opacity:0;pointer-events:none;transform:scale(.3);transition:opacity .15s ease-out,transform .15s ease-out,left .15s linear,top .15s linear}
+.fbtn.show{opacity:1;pointer-events:auto;transform:scale(1)}
+.fbtn .ic{font-size:1.02rem;line-height:1.1}
+.fbtn.on{border-color:#3a8bff;background:#101f38;color:#fff}
+.fbtn.fdbg.on{border-color:#ff4a3d;background:#2c1210}
+.fbtn.fcmp.on{border-color:#ff4a3d;background:#2c1210}
+.zbtn.hot{background:#ff4a3d;border-color:#ff4a3d;color:#fff;font-weight:700}
+#cmp{position:fixed;inset:0;z-index:70;background:#000;display:none}
+#cmp.show{display:block}
+.cmp-stage{position:absolute;inset:0;overflow:hidden;touch-action:none;background:#0b0b0d}
+.cmp-stage img{position:absolute;left:0;top:0;width:100%;height:100%;max-width:none;object-fit:contain;pointer-events:none;user-select:none;-webkit-user-drag:none;background:#0b0b0d}
+#cmpBWrap{position:absolute;inset:0;overflow:hidden;clip-path:inset(0 0 0 50%);-webkit-clip-path:inset(0 0 0 50%)}
+#cmpDiv{position:absolute;top:0;bottom:0;left:50%;width:2px;background:#fff;box-shadow:0 0 10px rgba(0,0,0,.75);z-index:3;pointer-events:none}
+#cmpDiv .cmp-h{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:40px;height:40px;border-radius:50%;background:#fff;color:#151517;display:flex;align-items:center;justify-content:center;font-size:1.05rem;box-shadow:0 2px 12px rgba(0,0,0,.6)}
+.cmp-lab{position:absolute;top:10px;background:rgba(0,0,0,.6);color:#fff;border-radius:8px;padding:3px 10px;font-size:.78rem;z-index:3;pointer-events:none}
+.cmp-lab.b{right:12px}
+.cmp-lab.a{left:12px}
+.cmp-tchip{position:absolute;top:12px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.62);color:#fff;border-radius:9px;padding:4px 12px;font-size:.8rem;z-index:4;pointer-events:none;direction:rtl;white-space:nowrap}
+
+</style></head><body>
+<div class="bar"><span class="dot" id="dot"></span><div class="t">نمایش — صفحه‌ها سر جایشان پر می‌شوند</div><button type="button" class="zbtn" id="mtoggle" style="display:none" title="حالتِ دیباگ/نهایی">دیباگ</button><button type="button" class="zbtn" id="zo" title="کوچک‌تر">−</button><span class="zv" id="zv">100%</span><button type="button" class="zbtn" id="zi" title="بزرگ‌تر">+</button><button type="button" class="zbtn" id="zf" title="پهنای صفحه">پهنا</button><div class="n" id="n">0</div></div>
+<div id="vport">
+<div id="wrap">
+<main class="c" id="cF"><div class="hint" id="hF">در انتظار اولین صفحه…</div></main>
+<main class="c hide" id="cD"><div class="hint" id="hD">در انتظار دیباگ…</div></main>
+</div>
+</div>
+<div class="plab" id="plab" dir="rtl"></div>
+<div class="pbar"><div class="pfill" id="pf"></div></div>
+<button type="button" id="fab" aria-label="منو" style="display:none">منو</button>
+<div id="cmp">
+  <div class="cmp-stage" id="cmpStage">
+    <img id="cmpA" alt="بعد — ترجمه‌شده" draggable="false">
+    <div id="cmpBWrap"><img id="cmpB" alt="قبل — اصلی" draggable="false"></div>
+    <div id="cmpDiv"><span class="cmp-h">⇔</span></div>
+    <span class="cmp-lab b">قبل</span>
+    <span class="cmp-lab a">بعد</span>
+    <div class="cmp-tchip" id="cmpT">صفحهٔ ۱</div>
+  </div>
+</div>
+
+__NEKO__
+<script>
+function UT(k,d){try{var t=window.UI_T;return (t&&t[k]!=null)?t[k]:d}catch(e){return d}}
+(function(){
+  var P = "__PREFIX__", D = "__DIR__", DBG = "__DBGDIR__", RUN = "__RUN__";
+  function ck(u){ return RUN + '|' + u; }
+  var cF = document.getElementById('cF'), cD = document.getElementById('cD'),
+      hF = document.getElementById('hF'), hD = document.getElementById('hD');
+  var arrived = 0, total = 0, dbgArrived = 0, dbgMode = false, busy = false;
+  var haveDbg = !!DBG, dbgTotal = -1;
+  function pad(i){ return ('000' + i).slice(-4); }
+  function curCont(){ return dbgMode ? cD : cF; }
+  function imgSrc(i, dbg){ return P + (dbg ? DBG : D) + 'live_' + pad(i + 1)
+                           + (dbg ? '_base.jpg' : '.jpg'); }
+  function bakedSrc(i){ return P + D + 'live_' + pad(i + 1) + '.jpg'; }
+  function sliceMark(i){ return P + D + 'w_' + pad(i + 1) + '.json'; }
+  function sliceUrl(i, k){ return P + D + 'w_' + pad(i + 1) + '_' + k + '.jpg'; }
+  var sliceMem = {};
+  function slicesFor(i, fresh){
+    var now = Date.now();
+    var m = sliceMem[i];
+    if (!fresh && m && (now - m.t) < 5000)
+      return Promise.resolve(m.ok ? m : null);
+    return fetch(sliceMark(i) + '?r=' + now, { cache: 'no-store' })
+      .then(function(r){ if (!r.ok) throw 0; return r.json(); })
+      .then(function(j){
+        m = { n: (parseInt(j && j.n, 10) || 0),
+              src: (parseInt(j && j.src, 10) || 0),
+              t: Date.now(), ok: true };
+        sliceMem[i] = m;
+        return m;
+      })
+      .catch(function(){
+        sliceMem[i] = { n: 0, src: 0, t: Date.now(), ok: false };
+        return null;
+      });
+  }
+
+  var idbOK = true, _db = null;
+  function idb(){
+    if (!idbOK) return Promise.resolve(null);
+    if (_db) return Promise.resolve(_db);
+    return new Promise(function(res){
+      try {
+        var q = indexedDB.open('mangaLiveCache', 1);
+        q.onupgradeneeded = function(e){
+          var d = e.target.result;
+          if (!d.objectStoreNames.contains('imgs')) d.createObjectStore('imgs');
+          if (!d.objectStoreNames.contains('ovls')) d.createObjectStore('ovls');
+        };
+        q.onsuccess = function(e){ _db = e.target.result; res(_db); };
+        q.onerror = function(){ idbOK = false; res(null); };
+        q.onblocked = function(){ res(null); };
+      } catch (e) { idbOK = false; res(null); }
+    });
+  }
+  function idbGet(st, k){
+    return idb().then(function(d){
+      if (!d) return undefined;
+      return new Promise(function(res){
+        try {
+          var t = d.transaction(st, 'readonly').objectStore(st).get(k);
+          t.onsuccess = function(){ res(t.result); };
+          t.onerror = function(){ res(undefined); };
+        } catch (e) { res(undefined); }
+      });
+    });
+  }
+  function idbPut(st, k, v){
+    return idb().then(function(d){
+      if (!d) return;
+      try {
+        var tx = d.transaction(st, 'readwrite');
+        tx.objectStore(st).put(v, k);
+        tx.oncomplete = function(){ if (st === 'imgs') prune(); };
+      } catch (e) {}
+    });
+  }
+  var _pruning = false;
+  function prune(){
+    if (_pruning) return;
+    _pruning = true;
+    idb().then(function(d){
+      if (!d) { _pruning = false; return; }
+      try {
+        var rq = d.transaction('imgs', 'readonly').objectStore('imgs').count();
+        rq.onsuccess = function(){
+          var n = rq.result;
+          if (n < 1600) { _pruning = false; return; }
+          var tx = d.transaction('imgs', 'readonly');
+          var cur = tx.objectStore('imgs').openCursor();
+          var items = [];
+          cur.onsuccess = function(e){
+            var c2 = e.target.result;
+            if (c2) { items.push([c2.key, (c2.value && c2.value.t) || 0]); c2.continue(); }
+            else {
+              items.sort(function(a, b){ return a[1] - b[1]; });
+              var del = items.slice(0, Math.max(0, n - 1200));
+              try {
+                var tx2 = d.transaction('imgs', 'readwrite');
+                for (var i = 0; i < del.length; i++)
+                  tx2.objectStore('imgs').delete(del[i][0]);
+              } catch (e3) {}
+              _pruning = false;
+            }
+          };
+        };
+        rq.onerror = function(){ _pruning = false; };
+      } catch (e) { _pruning = false; }
+    });
+  }
+  var blobs = new Map(), fails = new Map();
+  function imgGet(url, fresh, noFail){
+    if (!fresh && blobs.has(url)) return Promise.resolve(blobs.get(url));
+    if (!noFail && !fresh && fails.has(url) && (Date.now() - fails.get(url)) < 8000)
+      return Promise.reject(0);
+    if (fresh) fails.delete(url);
+    var pre = (!fresh)
+      ? idbGet('imgs', ck(url)).then(function(hit){
+          if (hit && hit.b) {
+            var u = URL.createObjectURL(hit.b);
+            blobs.set(url, u);
+            return u;
+          }
+          return null;
+        })
+      : Promise.resolve(null);
+    return pre.then(function(u){
+      if (u) return u;
+      return fetch(url + (fresh ? ('?r=' + Date.now()) : ''),
+                   fresh ? { cache: 'no-store' } : {})
+        .then(function(r){ if (!r.ok) throw 0; return r.blob(); })
+        .then(function(b){
+          idbPut('imgs', ck(url), { b: b, t: Date.now() });
+          var u2 = URL.createObjectURL(b);
+          blobs.set(url, u2);
+          return u2;
+        })
+        .catch(function(e){ fails.set(url, Date.now()); throw e; });
+    });
+  }
+  var ovlMem = new Map();
+  function ovlGet(url, fresh){
+    if (!fresh && ovlMem.has(url)) return Promise.resolve(ovlMem.get(url));
+    var pre = (!fresh)
+      ? idbGet('ovls', ck(url)).then(function(h){ return (h && h.j) ? h.j : null; })
+      : Promise.resolve(null);
+    return pre.then(function(j){
+      if (j) { ovlMem.set(url, j); return j; }
+      return fetch(url + (fresh ? ('?r=' + Date.now()) : ''),
+                   fresh ? { cache: 'no-store' } : {})
+        .then(function(r){ if (!r.ok) throw 0; return r.json(); })
+        .then(function(j2){
+          ovlMem.set(url, j2);
+          idbPut('ovls', ck(url), { j: j2, t: Date.now() });
+          return j2;
+        });
+    });
+  }
+
+  var phAR = '';
+  function phApply(d){
+    if (phAR) { try { d.style.aspectRatio = phAR; } catch (e) {} }
+  }
+  function mkPh(){
+    var d = document.createElement('div');
+    d.className = 'ph';
+    phApply(d);
+    d.innerHTML = '<span class="sp"></span>' + UT('rdr.translating', 'در حال ترجمه…');
+    return d;
+  }
+  function learnAR(node){
+    try {
+      if (phAR || !node) return;
+      if (node.classList && node.classList.contains('slotw')) return;
+      var im = (node.tagName === 'IMG') ? node
+        : (node.querySelector ? node.querySelector('img') : null);
+      if (!im || im.naturalWidth < 2 || im.naturalHeight < 2) return;
+      phAR = im.naturalWidth + '/' + im.naturalHeight;
+      var cs = [cF, cD];
+      for (var ci = 0; ci < cs.length; ci++) {
+        var phs = cs[ci].querySelectorAll('.ph');
+        for (var pi = 0; pi < phs.length; pi++) phApply(phs[pi]);
+      }
+    } catch (e) {}
+  }
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  function svgEl(t, at){
+    var e = document.createElementNS(SVGNS, t);
+    for (var k in at) e.setAttribute(k, at[k]);
+    return e;
+  }
+  function buildOvlSvg(j){
+    var W = (j.size && j.size[0]) || 900, H = (j.size && j.size[1]) || 1200;
+    var svg = svgEl('svg', {'class': 'dovl', 'viewBox': '0 0 ' + W + ' ' + H,
+                            'preserveAspectRatio': 'none'});
+    var gDet = svgEl('g', {'class': 'g-det'});
+    var gPdet = svgEl('g', {'class': 'g-pdet'});
+    var gRec = svgEl('g', {'class': 'g-rec'});
+    if (j.det) {
+      var sw = Math.max(2, W / 300), fs = Math.max(12, Math.round(W / 45));
+      for (var i = 0; i < j.det.length; i++) {
+        var d = j.det[i];
+        gDet.appendChild(svgEl('rect', {
+          x: d[0], y: d[1], width: Math.max(1, d[2] - d[0]),
+          height: Math.max(1, d[3] - d[1]),
+          fill: 'none', stroke: '#00e640', 'stroke-width': sw}));
+        var t = svgEl('text', {x: d[0] + 4, y: d[1] + Math.max(12, fs),
+                               fill: '#00e640', 'font-size': fs,
+                               'font-weight': 'bold',
+                               'font-family': 'sans-serif'});
+        t.textContent = 'D' + ('0' + i).slice(-2) + ' ' + (d[4] || '');
+        gDet.appendChild(t);
+      }
+    }
+    if (j.pdet) {
+      var sw2 = Math.max(2, W / 340);
+      for (var k = 0; k < j.pdet.length; k++) {
+        var q = j.pdet[k];
+        if (!q || q.length < 2) continue;
+        var pts = [];
+        for (var p2 = 0; p2 < q.length; p2++) pts.push(q[p2][0] + ',' + q[p2][1]);
+        gPdet.appendChild(svgEl('polygon', {points: pts.join(' '),
+                                            fill: 'none', stroke: '#3a8bff',
+                                            'stroke-width': sw2}));
+      }
+    }
+    if (j.rec) {
+      var sw3 = Math.max(1.5, W / 380), fs2 = Math.max(11, Math.round(W / 50));
+      for (var m = 0; m < j.rec.length; m++) {
+        var r = j.rec[m];
+        var col = (r[4] === 'promo') ? '#ff9f0a' : '#ff3b30';
+        gRec.appendChild(svgEl('rect', {x: r[0], y: r[1],
+                                        width: Math.max(1, r[2]),
+                                        height: Math.max(1, r[3]),
+                                        fill: 'none', stroke: col,
+                                        'stroke-width': sw3}));
+        if (r[5]) {
+          var t2 = svgEl('text', {x: r[0],
+                                  y: Math.max(fs2, r[1] - Math.round(W / 42)),
+                                  fill: (r[4] === 'promo') ? '#ff9f0a' : '#ffd60a',
+                                  'font-size': fs2,
+                                  'font-family': 'sans-serif'});
+          t2.textContent = ('[' + m + '] ' + r[5]).slice(0, 44);
+          gRec.appendChild(t2);
+        }
+      }
+    }
+    svg.appendChild(gDet); svg.appendChild(gPdet); svg.appendChild(gRec);
+    return svg;
+  }
+  function putOvl(el, j){
+    try {
+      var old = el.querySelectorAll('svg.dovl');
+      for (var i = 0; i < old.length; i++) {
+        if (old[i].parentNode === el) el.removeChild(old[i]);
+      }
+      el.appendChild(buildOvlSvg(j));
+    } catch (e) {}
+  }
+  var ovlBusy = {};
+  function ensureOvl(slot){
+    var el = cD.children[slot - 1];
+    if (!el || !el.classList || !el.classList.contains('dslot') || !el.__ok) return;
+    if (el.querySelector('svg.dovl')) return;
+    if (ovlBusy[slot]) return;
+    ovlBusy[slot] = 1;
+    ovlGet(P + DBG + 'live_' + pad(slot) + '.json')
+      .then(function(j){ putOvl(el, j); ovlBusy[slot] = 0; })
+      .catch(function(){ ovlBusy[slot] = 0; });
+  }
+  function slotFilled(el){
+    return !!(el && el.__ok);
+  }
+  function fillSlot(cont, i){
+    var cur = cont.children[i];
+    if (!cur || slotFilled(cur) || cur.__pend) return;
+    if (cur.__failT && (Date.now() - cur.__failT) < 8000) return;
+    var dbg = (cont === cD);
+    var node = null, im = null;
+    cur.__pend = 1;
+    var placed = false;
+    var place = function(ok){
+      if (placed) return;
+      placed = true;
+      var c2 = cont.children[i];
+      if (ok && c2 === cur) {
+        cont.replaceChild(node, cur);
+        node.__ok = 1;
+        learnAR(node);
+        if (dbg) ensureOvl(i + 1);
+      } else if (!ok) {
+        cur.__pend = 0;
+        cur.__failT = Date.now();
+      }
+    };
+    if (dbg) {
+      node = document.createElement('div');
+      node.className = 'dslot';
+      im = document.createElement('img');
+      im.alt = 'صفحهٔ ' + (i + 1);
+      im.decoding = 'async';
+      node.appendChild(im);
+      im.onload = function(){ place(1); };
+      var dstg = 0;
+      im.onerror = function(){
+        if (dstg === 0) {
+          dstg = 1;
+          var du = P + DBG + 'live_' + pad(i + 1) + '.jpg';
+          imgGet(du).then(function(u){ im.src = u; })
+            .catch(function(){ im.src = du; });
+          return;
+        }
+        if (dstg === 1) {
+          dstg = 2;
+          node.__baked = 1;
+          placed = false;
+          imgGet(bakedSrc(i)).then(function(u){ im.src = u; })
+            .catch(function(){ im.src = bakedSrc(i); });
+          im.onerror = function(){ place(0); };
+          return;
+        }
+        place(0);
+      };
+      imgGet(imgSrc(i, true))
+        .then(function(u){ im.src = u; if (im.complete && im.naturalWidth > 0) place(1); })
+        .catch(function(){ im.src = imgSrc(i, true); });
+    } else {
+      slicesFor(i).then(function(sl){
+        if (placed) return;
+        if (sl && sl.n > 0) {
+          node = document.createElement('div');
+          node.className = 'slotw';
+          node.__n = sl.n;
+          var firstIm = null;
+          for (var k = 1; k <= sl.n; k++) {
+            (function(kk){
+              var im2 = document.createElement('img');
+              im2.alt = 'صفحهٔ ' + (i + 1) + ' — ' + kk + '/' + sl.n;
+              im2.decoding = 'async';
+              node.appendChild(im2);
+              if (kk === 1) firstIm = im2;
+              imgGet(sliceUrl(i, kk)).then(function(u){ im2.src = u; })
+                .catch(function(){ im2.src = sliceUrl(i, kk); });
+            })(k);
+          }
+          if (firstIm) {
+            firstIm.onload = function(){ place(1); };
+            firstIm.onerror = function(){ place(0); };
+          } else { place(0); }
+        } else {
+          im = document.createElement('img');
+          im.alt = 'صفحهٔ ' + (i + 1);
+          im.decoding = 'async';
+          node = im;
+          im.onload = function(){ place(1); };
+          im.onerror = function(){ place(0); };
+          imgGet(imgSrc(i, false))
+            .then(function(u){ im.src = u; if (im.complete && im.naturalWidth > 0) place(1); })
+            .catch(function(){ im.src = imgSrc(i, false); });
+        }
+      });
+    }
+  }
+  var b = document.getElementById('n'), dot = document.getElementById('dot');
+  function render(){
+    var cont = dbgMode ? cD : cF, hEl = dbgMode ? hD : hF;
+    var a = dbgMode ? dbgArrived : arrived;
+    var want = Math.max(total, a);
+    if (hEl && hEl.parentNode === cont && (a > 0 || total > 0)) {
+      cont.removeChild(hEl);
+    }
+    while (cont.children.length < want) cont.appendChild(mkPh());
+    for (var i = 0; i < want && i < a; i++)
+      fillSlot(cont, i);
+    b.textContent = a + (total > 0 ? ' / ' + total : '');
+    var fin = (total > 0 && a >= total);
+    b.className = 'n' + (fin ? ' done' : '');
+    dot.className = 'dot' + (fin ? ' off' : '');
+  }
+
+  function setMode(dbg){
+    if (dbg && !haveDbg) return;
+    if (dbg === dbgMode) return;
+    dbgMode = dbg;
+    cF.classList.toggle('hide', dbgMode);
+    cD.classList.toggle('hide', !dbgMode);
+    applyOv();
+    updateFabVis();
+    updateFan();
+    render();
+    probe();
+  }
+  function updateFabVis(){
+    var mt = document.getElementById('mtoggle');
+    if (mt) {
+      mt.style.display = haveDbg ? '' : 'none';
+      mt.textContent = dbgMode ? UT('rdr.final', 'نهایی') : UT('rdr.debug', 'دیباگ');
+      if (dbgMode) mt.classList.add('hot'); else mt.classList.remove('hot');
+    }
+    var show = !!(dbgMode && haveDbg);
+    fab.style.display = show ? '' : 'none';
+    if (!show) {
+      fanState = 0;
+      updateFan();
+      if (cmpOn) cmpClose();
+    }
+  }
+  var ov = { det: 1, pdet: 1, rec: 1 };
+  try {
+    var _so = JSON.parse(localStorage.getItem('mangaLiveOv') || 'null');
+    if (_so && typeof _so === 'object')
+      ov = { det: _so.det ? 1 : 0, pdet: _so.pdet ? 1 : 0, rec: _so.rec ? 1 : 0 };
+  } catch (e) {}
+  function saveOv(){
+    try { localStorage.setItem('mangaLiveOv', JSON.stringify(ov)); } catch (e) {}
+  }
+  function applyOv(){
+    cD.classList.toggle('no-det', !ov.det);
+    cD.classList.toggle('no-pdet', !ov.pdet);
+    cD.classList.toggle('no-rec', !ov.rec);
+  }
+  applyOv();
+
+  var fab = document.getElementById('fab');
+  var fanState = 0;
+  var fans = [];
+  var fanDefs = [
+    { key: 'det', ic: '◫', lb: UT('rdr.fan_det', 'det') },
+    { key: 'pdet', ic: '◺', lb: UT('rdr.fan_pdet', 'p-det') },
+    { key: 'rec', ic: '▤', lb: UT('rdr.fan_rec', 'rec') },
+    { key: 'cmp', ic: '⇄', lb: UT('rdr.fan_cmp', 'قبل/بعد') },
+    { key: 'prev', ic: '‹', lb: UT('rdr.fan_prev', 'قبلی'), cmpOnly: true },
+    { key: 'next', ic: '›', lb: UT('rdr.fan_next', 'بعدی'), cmpOnly: true }
+  ];
+  for (var fi = 0; fi < fanDefs.length; fi++) {
+    var fb = document.createElement('button');
+    fb.type = 'button';
+    fb.className = 'fbtn';
+    fb.innerHTML = '<span class="ic"></span><span class="lb"></span>';
+    fb.setAttribute('data-k', fanDefs[fi].key);
+    document.body.appendChild(fb);
+    fans.push(fb);
+  }
+  (function(){
+    var px = null;
+    try { px = JSON.parse(localStorage.getItem('mangaLiveFabPos2') || 'null'); } catch (e) {}
+    if (px && typeof px.x === 'number' && typeof px.y === 'number') {
+      placeFabXY(px.x, px.y);
+    }
+  })();
+  var mtEl = document.getElementById('mtoggle');
+  if (mtEl) mtEl.addEventListener('click', function(){ setMode(!dbgMode); });
+  updateFabVis();
+  function placeFabXY(cx, cy){
+    var r = 30;
+    var x = Math.min(Math.max(cx, r + 4), window.innerWidth - r - 4);
+    var y = Math.min(Math.max(cy, r + 46), window.innerHeight - r - 8);
+    fab.style.left = (x - r) + 'px';
+    fab.style.top = (y - r) + 'px';
+    fab.style.right = 'auto';
+    fab.style.bottom = 'auto';
+    fab.style.marginLeft = '0';
+  }
+  var fdrag = null;
+  fab.addEventListener('pointerdown', function(e){
+    fdrag = { x: e.clientX, y: e.clientY, moved: false, id: e.pointerId };
+    try { fab.setPointerCapture(e.pointerId); } catch (e2) {}
+    e.preventDefault();
+  });
+  fab.addEventListener('pointermove', function(e){
+    if (!fdrag) return;
+    var dx = e.clientX - fdrag.x, dy = e.clientY - fdrag.y;
+    if (!fdrag.moved && Math.hypot(dx, dy) > 10) fdrag.moved = true;
+    if (fdrag.moved) {
+      fdrag.x = e.clientX; fdrag.y = e.clientY;
+      placeFabXY(e.clientX, e.clientY);
+      updateFan();
+    }
+  });
+  function fabUp(e){
+    if (!fdrag) return;
+    var moved = fdrag.moved;
+    fdrag = null;
+    if (moved) {
+      try {
+        var fr = fab.getBoundingClientRect();
+        localStorage.setItem('mangaLiveFabPos2',
+          JSON.stringify({ x: fr.left + fr.width / 2, y: fr.top + fr.height / 2 }));
+      } catch (e2) {}
+      return;
+    }
+    fanState = fanState ? 0 : 1;
+    updateFan();
+  }
+  fab.addEventListener('pointerup', fabUp);
+  fab.addEventListener('pointercancel', function(){ fdrag = null; });
+  function fanPositions(){
+    var fr = fab.getBoundingClientRect();
+    var cx = fr.left + fr.width / 2, cy = fr.top + fr.height / 2;
+    var n = fans.length;
+    var bis = Math.atan2(window.innerHeight / 2 - cy,
+                        window.innerWidth / 2 - cx);
+    var step = Math.min(40 * Math.PI / 180, 2.6 / Math.max(1, n - 1));
+    var half = step * (n - 1) / 2;
+    var R = Math.min(104, Math.max(84, window.innerWidth * 0.16));
+    var pts = [];
+    for (var i0 = 0; i0 < n; i0++) {
+      var a = bis - half + i0 * step;
+      pts.push({ x: cx + Math.cos(a) * R, y: cy + Math.sin(a) * R });
+    }
+    var fabPt = { x: cx, y: cy };
+    var sep = function(pa, pb, w){
+      var dx = pb.x - pa.x, dy = pb.y - pa.y;
+      var ox = 68 - Math.abs(dx), oy = 68 - Math.abs(dy);
+      if (ox > 0 && oy > 0) {
+        if (ox <= oy) {
+          var sx = (dx >= 0 ? 1 : -1) * ox * w;
+          pa.x -= sx; pb.x += sx;
+        } else {
+          var sy = (dy >= 0 ? 1 : -1) * oy * w;
+          pa.y -= sy; pb.y += sy;
+        }
+        return true;
+      }
+      return false;
+    };
+    for (var it = 0; it < 20; it++) {
+      var moved = false;
+      for (var i1 = 0; i1 < n; i1++) for (var j1 = i1 + 1; j1 < n; j1++)
+        if (sep(pts[i1], pts[j1], 0.3)) moved = true;
+      for (var i2 = 0; i2 < n; i2++) {
+        var fdx = pts[i2].x - fabPt.x, fdy = pts[i2].y - fabPt.y;
+        var fox = 74 - Math.abs(fdx), foy = 74 - Math.abs(fdy);
+        if (fox > 0 && foy > 0) {
+          if (fox <= foy) pts[i2].x += (fdx >= 0 ? 1 : -1) * fox;
+          else pts[i2].y += (fdy >= 0 ? 1 : -1) * foy;
+          moved = true;
+        }
+      }
+      for (var k1 = 0; k1 < n; k1++) {
+        pts[k1].x = Math.min(Math.max(pts[k1].x, 32), window.innerWidth - 32);
+        pts[k1].y = Math.min(Math.max(pts[k1].y, 76), window.innerHeight - 32);
+      }
+      if (!moved) break;
+    }
+    return pts;
+  }
+  function updateFan(){
+    var pts = fanPositions();
+    var show = fanState >= 1 && haveDbg;
+    fab.textContent = show ? UT('rdr.close', '✕') : UT('rdr.menu', 'منو');
+    fab.classList.toggle('open', show);
+    for (var i = 0; i < fans.length; i++) {
+      var fb = fans[i];
+      var def = fanDefs[i];
+      fb.style.left = (pts[i].x - 29) + 'px';
+      fb.style.top = (pts[i].y - 29) + 'px';
+      var isCmp = def.key === 'cmp';
+      fb.querySelector('.ic').textContent =
+        (isCmp && cmpOn) ? '✕' : def.ic;
+      fb.querySelector('.lb').textContent =
+        (isCmp && cmpOn) ? UT('rdr.fan_close', 'بستن') : def.lb;
+      fb.classList.toggle('fcmp', isCmp);
+      fb.classList.toggle('on', isCmp ? !!cmpOn : !!ov[def.key]);
+      fb.title = isCmp ? UT('rdr.fan_cmp_title', 'مقایسهٔ قبل/بعد') :
+        (def.key === 'prev' || def.key === 'next') ? UT('rdr.fan_pp_title', 'صفحهٔ قبل/بعد در مقایسه') :
+        (({ det: 'detector.onnx', pdet: 'paddle det', rec: 'paddle rec' })[def.key] || '');
+      fb.classList.toggle('show', show && (!def.cmpOnly || cmpOn));
+    }
+  }
+  for (var fj = 0; fj < fans.length; fj++) {
+    (function(fb){
+      fb.addEventListener('click', function(e){
+        e.stopPropagation();
+        var k = fb.getAttribute('data-k');
+        if (k === 'cmp') { if (cmpOn) cmpClose(); else cmpOpenFn(); updateFan(); return; }
+        if (k === 'prev') { cmpLoad(cmpIdx - 1); updateFan(); return; }
+        if (k === 'next') { cmpLoad(cmpIdx + 1); updateFan(); return; }
+        ov[k] = ov[k] ? 0 : 1;
+        saveOv();
+        applyOv();
+        if (!dbgMode) setMode(true);
+        updateFan();
+      });
+    })(fans[fj]);
+  }
+
+  function stackCount(){
+    return Math.max(1, (dbgMode ? dbgArrived : arrived) || curCont().children.length || 1);
+  }
+  function curPageIdx(){
+    var cont = curCont();
+    var best = 0;
+    for (var i = 0; i < cont.children.length; i++) {
+      var ch = cont.children[i];
+      var top = ch.getBoundingClientRect().top;
+      if (top <= window.innerHeight * 0.35) best = i;
+      else break;
+    }
+    return best;
+  }
+  function goToPage(idx){
+    var cont = curCont();
+    if (idx < 0) idx = 0;
+    var n = cont.children.length;
+    if (idx >= n) idx = n - 1;
+    var ch = cont.children[idx];
+    if (!ch) return;
+    var top = ch.getBoundingClientRect().top + window.scrollY - 54;
+    window.scrollTo(0, Math.max(0, top));
+  }
+  var cmpEl = document.getElementById('cmp'),
+      cmpStage = document.getElementById('cmpStage'),
+      cmpBWrap = document.getElementById('cmpBWrap'),
+      cmpBImg = document.getElementById('cmpB'),
+      cmpAImg = document.getElementById('cmpA'),
+      cmpDivEl = document.getElementById('cmpDiv'),
+      cmpT = document.getElementById('cmpT');
+  var cmpOn = false, cmpFracV = 0.5, cmpIdx = 0;
+  function cmpSet(f){
+    cmpFracV = Math.min(1, Math.max(0, f));
+    var pc = (cmpFracV * 100).toFixed(2) + '%';
+    cmpBWrap.style.clipPath = 'inset(0 0 0 ' + pc + ')';
+    try { cmpBWrap.style.webkitClipPath = 'inset(0 0 0 ' + pc + ')'; } catch (e) {}
+    cmpDivEl.style.left = pc;
+  }
+  function cmpPages(){
+    return Math.max(1, Math.max(arrived || 0, dbgArrived || 0));
+  }
+  function cmpLoad(idx){
+    var n = cmpPages();
+    cmpIdx = Math.min(Math.max(0, idx), n - 1);
+    var au = imgSrc(cmpIdx, false), bu = imgSrc(cmpIdx, true);
+    imgGet(au).then(function(u){ cmpAImg.src = u; })
+      .catch(function(){ cmpAImg.src = au; });
+    imgGet(bu).then(function(u){ cmpBImg.src = u; })
+      .catch(function(){
+        imgGet(bakedSrc(cmpIdx)).then(function(u){ cmpBImg.src = u; })
+          .catch(function(){ cmpBImg.src = au; });
+      });
+    cmpT.textContent = UT('rdr.page', 'صفحهٔ ') + String(cmpIdx + 1).replace(/\d/g, function(d){ return '\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9'[+d]; }) + UT('rdr.of', ' از ') + String(n).replace(/\d/g, function(d){ return '\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9'[+d]; });
+    goToPage(cmpIdx);
+  }
+  function cmpOpenFn(){
+    cmpOn = true;
+    cmpEl.classList.add('show');
+    cmpLoad(curPageIdx());
+    cmpSet(cmpFracV);
+    fanState = 1;
+    updateFan();
+  }
+  function cmpClose(){
+    cmpOn = false;
+    try { cmpEl.classList.remove('show'); } catch (e) {}
+    updateFan();
+  }
+  var cdrag = false;
+  function cmpFromX(x){
+    var r = cmpStage.getBoundingClientRect();
+    if (r.width < 2) return;
+    cmpSet((x - r.left) / r.width);
+  }
+  cmpStage.addEventListener('pointerdown', function(e){
+    cdrag = true;
+    try { cmpStage.setPointerCapture(e.pointerId); } catch (e2) {}
+    cmpFromX(e.clientX);
+    e.preventDefault();
+  });
+  cmpStage.addEventListener('pointermove', function(e){ if (cdrag) cmpFromX(e.clientX); });
+  cmpStage.addEventListener('pointerup', function(){ cdrag = false; });
+  cmpStage.addEventListener('pointercancel', function(){ cdrag = false; });
+  document.addEventListener('pointerdown', function(e){
+    if (cmpOn) return;
+    if (fanState === 0) return;
+    if (e.target === fab || fab.contains(e.target)) return;
+    for (var i = 0; i < fans.length; i++)
+      if (fans[i].contains(e.target)) return;
+    fanState = 0;
+    updateFan();
+  });
+  document.addEventListener('keydown', function(e){
+    if (e.key === 'Escape') {
+      if (cmpOn) { cmpClose(); return; }
+      fanState = 0; updateFan();
+    }
+  });
+
+  function pollDbgTotal(){
+    if (!haveDbg) return;
+    fetch(P + DBG + 'total.txt', { cache: 'no-store' })
+      .then(function(r){ return r.ok ? r.text() : ''; })
+      .then(function(t){
+        var v = parseInt((t || '').trim(), 10);
+        if (v > 0 && v > dbgTotal) { dbgTotal = v; if (dbgMode) render(); }
+      })
+      .catch(function(){});
+  }
+  setInterval(pollDbgTotal, 4000);
+  pollDbgTotal();
+  var probeMiss = 0;
+  function probe(){
+    if (busy) return;
+    var a = dbgMode ? dbgArrived : arrived, mode = dbgMode;
+    if (total > 0 && a >= total) return;
+    busy = true;
+    var done = function(ok){
+      busy = false;
+      if (ok && dbgMode === mode) {
+        if (mode) dbgArrived = Math.max(dbgArrived, a + 1);
+        else arrived = Math.max(arrived, a + 1);
+        render();
+        setTimeout(probe, 60);
+      }
+    };
+    if (mode) {
+      var tryBaked = function(){
+        fetch(bakedSrc(a), { method: 'HEAD', cache: 'no-store' })
+          .then(function(r2){ done(r2.ok); })
+          .catch(function(){ done(false); });
+      };
+      fetch(P + DBG + 'live_' + pad(a + 1) + '_base.jpg',
+            { method: 'HEAD', cache: 'no-store' })
+        .then(function(r){
+          if (r.ok) { done(true); return; }
+          fetch(P + DBG + 'live_' + pad(a + 1) + '.jpg',
+                { method: 'HEAD', cache: 'no-store' })
+            .then(function(r1){
+              if (r1.ok) { done(true); return; }
+              tryBaked();
+            })
+            .catch(function(){ tryBaked(); });
+        })
+        .catch(function(){ tryBaked(); });
+    } else {
+      fetch(sliceMark(a) + '?r=' + Date.now(), { cache: 'no-store' })
+        .then(function(r){
+          if (r.ok) { probeMiss = 0; done(true); return; }
+          probeMiss++;
+          if (probeMiss >= 12) {
+            imgGet(imgSrc(a, false), false, true)
+              .then(function(){ probeMiss = 0; done(true); })
+              .catch(function(){ done(false); });
+          } else if (probeMiss >= 5) {
+            fetch(imgSrc(a, false), { method: 'HEAD', cache: 'no-store' })
+              .then(function(r2){ done(r2.ok); })
+              .catch(function(){ done(false); });
+          } else done(false);
+        })
+        .catch(function(){ done(false); });
+    }
+  }
+  function hotSwap(el, url){
+    try {
+      if (!el || el.tagName !== 'IMG') return;
+      if (el.getAttribute('src') === url) return;
+      if (el.__swapBusy) { el.__swapNext = url; return; }
+      el.__swapBusy = 1;
+      var par = el.parentNode;
+      if (!par) { el.__swapBusy = 0; return; }
+      var cov = document.createElement('img');
+      cov.alt = ''; cov.draggable = false;
+      cov.style.cssText = 'position:absolute;z-index:6;pointer-events:none;user-select:none;-webkit-user-drag:none;margin:0;content-visibility:visible;';
+      var place = function(){
+        try {
+          cov.style.left = el.offsetLeft + 'px';
+          cov.style.top = el.offsetTop + 'px';
+          cov.style.width = el.offsetWidth + 'px';
+          cov.style.height = el.offsetHeight + 'px';
+        } catch (e0) {}
+      };
+      var cleanup = function(){
+        try { cov.remove(); } catch (e4) { try { par.removeChild(cov); } catch (e6) {} }
+        el.__swapBusy = 0;
+        var nx = el.__swapNext; el.__swapNext = null;
+        if (nx) hotSwap(el, nx);
+      };
+      var step2 = function(){
+        try { el.onerror = function(){ cleanup(); }; } catch (e5) {}
+        try { el.src = url; } catch (e3) { cleanup(); return; }
+        var fin = function(){ requestAnimationFrame(cleanup); };
+        if (el.decode) { el.decode().then(fin, fin); } else { setTimeout(fin, 90); }
+      };
+      var cover = function(){
+        try {
+          if (cov.naturalWidth > 1 && cov.naturalHeight > 1)
+            el.style.aspectRatio = cov.naturalWidth + '/' + cov.naturalHeight;
+        } catch (e2) {}
+        place();
+        par.appendChild(cov);
+        requestAnimationFrame(step2);
+      };
+      cov.src = url;
+      if (cov.decode) { cov.decode().then(cover, cover); }
+      else { cov.onload = cover; cov.onerror = cover; }
+    } catch (err) {
+      try { el.src = url; } catch (e2) {}
+    }
+  }
+  function swapFullSlot(el2, slot){
+    var u = P + D + 'live_' + pad(slot) + '.jpg';
+    if (el2.tagName === 'IMG') {
+      imgGet(u, true)
+        .then(function(w){ if (!dbgMode) hotSwap(el2, w); else el2.src = w; })
+        .catch(function(){});
+      return;
+    }
+    var im = document.createElement('img');
+    im.alt = 'صفحهٔ ' + slot;
+    im.decoding = 'async';
+    im.onload = function(){
+      try { cF.replaceChild(im, el2); im.__ok = 1; } catch (e) {}
+    };
+    imgGet(u, true)
+      .then(function(w){ im.src = w; })
+      .catch(function(){ im.src = u; });
+  }
+  function rebuildSlotSlices(el2, slot, n){
+    var d = document.createElement('div');
+    d.className = 'slotw';
+    d.__n = n;
+    var firstIm = null;
+    for (var k = 1; k <= n; k++) {
+      (function(kk){
+        var im = document.createElement('img');
+        im.alt = 'صفحهٔ ' + slot + ' — ' + kk + '/' + n;
+        im.decoding = 'async';
+        d.appendChild(im);
+        if (kk === 1) firstIm = im;
+        imgGet(sliceUrl(slot - 1, kk), true)
+          .then(function(u){ im.src = u; })
+          .catch(function(){ im.src = sliceUrl(slot - 1, kk); });
+      })(k);
+    }
+    var swapped = false;
+    var swap = function(){
+      if (swapped) return;
+      swapped = true;
+      try { cF.replaceChild(d, el2); d.__ok = 1; } catch (e) {}
+    };
+    if (firstIm) {
+      firstIm.onload = swap;
+      setTimeout(swap, 2500);
+    } else swap();
+  }
+  var mtF = {}, mtD = {};
+  function pollMtimesDir(mm, dirKey, isDbg){
+    if (!(isDbg ? dbgArrived : arrived)) return;
+    fetch(P + dirKey + 'mtimes.txt?r=' + Date.now(), { cache: 'no-store' })
+      .then(function(r){ return r.ok ? r.text() : ''; })
+      .then(function(t){
+        if (!t) return;
+        var firstPass = !mm.__init;
+        var lines = t.split('\n');
+        var last = {};
+        for (var k = 0; k < lines.length; k++) {
+          var m = lines[k].trim().split(/\s+/);
+          if (m.length < 2) continue;
+          var s0 = parseInt(m[0], 10);
+          if (s0 >= 1) last[s0] = m[1];
+        }
+        var cnt = isDbg ? dbgArrived : arrived;
+        for (var slotStr in last) {
+          var slot = parseInt(slotStr, 10);
+          var mt = last[slotStr];
+          if (!(slot >= 1 && slot <= cnt)) continue;
+          if (mm[slot] === mt) continue;
+          mm[slot] = mt;
+          if (firstPass) continue;
+          if (isDbg) {
+            (function(slot){
+              var el = cD.children[slot - 1];
+              var im = el && el.querySelector ? el.querySelector('img') : null;
+              if (!im) return;
+              var nu = P + DBG + 'live_' + pad(slot) + '_base.jpg';
+              imgGet(nu, true)
+                .then(function(u){
+                  if (dbgMode) hotSwap(im, u);
+                  else { im.src = u; }
+                })
+                .catch(function(){});
+              var ojU = P + DBG + 'live_' + pad(slot) + '.json';
+              ovlMem.delete(ojU);
+              (function(el2, u2){
+                var tries = 0;
+                var go = function(){
+                  ovlGet(u2, true)
+                    .then(function(j){
+                      if (el2 && el2.parentNode) putOvl(el2, j);
+                    })
+                    .catch(function(){
+                      if (tries++ < 3) setTimeout(go, 700);
+                    });
+                };
+                go();
+              })(el, ojU);
+            })(slot);
+          } else {
+            (function(slot, engMt){
+              var el2 = cF.children[slot - 1];
+              if (!el2) return;
+              var applySlices = function(sl2){
+                if (sl2 && sl2.n > 0 && sl2.src >= engMt - 400) {
+                  if (el2.classList && el2.classList.contains('slotw')
+                      && el2.__n === sl2.n) {
+                    for (var k2 = 1; k2 <= sl2.n; k2++) {
+                      (function(kk){
+                        var im3 = el2.children[kk - 1];
+                        if (!im3) return;
+                        imgGet(sliceUrl(slot - 1, kk), true)
+                          .then(function(u){
+                            if (!dbgMode) hotSwap(im3, u);
+                            else im3.src = u;
+                          })
+                          .catch(function(){});
+                      })(k2);
+                    }
+                  } else {
+                    rebuildSlotSlices(el2, slot, sl2.n);
+                  }
+                } else if (sl2 && sl2.n > 0) {
+                  setTimeout(function(){
+                    slicesFor(slot - 1, true).then(function(sl3){
+                      if (sl3 && sl3.n > 0 && sl3.src >= engMt - 400)
+                        applySlices(sl3);
+                      else
+                        swapFullSlot(el2, slot);
+                    });
+                  }, 450);
+                } else {
+                  swapFullSlot(el2, slot);
+                }
+              };
+              slicesFor(slot - 1, true).then(applySlices);
+            })(slot, parseInt(mt, 10) || 0);
+          }
+        }
+        mm.__init = 1;
+      })
+      .catch(function(){});
+  }
+  function pollMtimes(){
+    pollMtimesDir(mtF, D, false);
+    if (haveDbg) pollMtimesDir(mtD, DBG, true);
+  }
+  function pollTotal(){
+    fetch(P + D + 'total.txt', { cache: 'no-store' })
+      .then(function(r){ return r.ok ? r.text() : ''; })
+      .then(function(t){
+        var v = parseInt((t || '').trim(), 10);
+        if (v > 0 && v > total) { total = v; render(); }
+      })
+      .catch(function(){});
+  }
+  setInterval(function(){
+    pollTotal();
+    pollMtimes();
+    probe();
+    render();
+  }, 1800);
+
+  var zv = document.getElementById('zv'), pf = document.getElementById('pf');
+  var wrap = document.getElementById('wrap');
+  var z = 1, panX = 0;
+  var baseW = function(){ return Math.max(200, Math.min(900, window.innerWidth || 360)); };
+  var applyZoom = function(nz, cx, cy){
+    nz = Math.min(4, Math.max(0.5, +nz || 1));
+    var vw = window.innerWidth || 360;
+    var sx = (typeof cx === 'number') ? cx : (vw / 2);
+    var sy = (typeof cy === 'number') ? cy : (window.innerHeight / 2);
+    var r0 = wrap.getBoundingClientRect();
+    var topDoc = r0.top + window.scrollY;
+    var oldW = Math.max(1, r0.width || 1);
+    var frX = Math.max(0, Math.min(1, (sx - r0.left) / oldW));
+    var relY = (window.scrollY + sy - topDoc) / Math.max(0.01, z);
+    z = nz;
+    var newW = Math.round(baseW() * z);
+    wrap.style.maxWidth = 'none';
+    wrap.style.width = newW + 'px';
+    wrap.style.marginLeft = 'auto';
+    wrap.style.marginRight = 'auto';
+    if (newW > vw) {
+      var r1 = wrap.getBoundingClientRect();
+      var wantLeft = sx - frX * newW;
+      panX = Math.max(0, Math.min(newW - vw, panX + (wantLeft - r1.left)));
+      wrap.style.transform = 'translateX(' + Math.round(panX) + 'px)';
+    } else {
+      panX = 0;
+      wrap.style.transform = '';
+    }
+    window.scrollTo(0, Math.max(0, topDoc + relY * z - sy));
+    if (zv) zv.textContent = Math.round(z * 100) + '%';
+  };
+  var zi = document.getElementById('zi'), zo = document.getElementById('zo'),
+      zf = document.getElementById('zf');
+  if (zi) zi.addEventListener('click', function(){ applyZoom(z * 1.25); });
+  if (zo) zo.addEventListener('click', function(){ applyZoom(z * 0.8); });
+  if (zf) zf.addEventListener('click', function(){ applyZoom(1); });
+  window.addEventListener('wheel', function(e){
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    applyZoom(z * (e.deltaY < 0 ? 1.12 : 1 / 1.12), e.clientX, e.clientY);
+  }, { passive: false });
+  document.addEventListener('keydown', function(e){
+    if (e.key === '+' || e.key === '=') applyZoom(z * 1.15);
+    else if (e.key === '-' || e.key === '_') applyZoom(z * 0.87);
+    else if (e.key === '0') applyZoom(1);
+  });
+  var _zqArg = null, _zqRaf = 0;
+  var applyZoomQ = function(nz, cx, cy){
+    _zqArg = [nz, cx, cy];
+    if (_zqRaf) return;
+    _zqRaf = requestAnimationFrame(function(){
+      _zqRaf = 0;
+      var q = _zqArg; _zqArg = null;
+      if (q) applyZoom(q[0], q[1], q[2]);
+    });
+  };
+  var pinch = null, pan = null, lastTapT = 0, lastTapX = 0, lastTapY = 0;
+  var tDist = function(a, b){ return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); };
+  var tMid = function(a, b){ return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 }; };
+  var tapOnCtl = function(t){
+    try { return !!(t && t.closest && t.closest('button, a, input, select, textarea, .zbtn, .fbtn')); }
+    catch (e) { return false; }
+  };
+  document.addEventListener('touchstart', function(e){
+    if (e.touches.length === 2) {
+      pinch = { startDist: tDist(e.touches[0], e.touches[1]), startZ: z };
+      pan = null;
+    } else if (e.touches.length === 1) {
+      pan = { x: e.touches[0].clientX, y: e.touches[0].clientY,
+              st: window.scrollY, px: panX, moved: false };
+    }
+  }, { passive: true });
+  document.addEventListener('touchmove', function(e){
+    if (pinch && e.touches.length === 2) {
+      e.preventDefault();
+      var d = tDist(e.touches[0], e.touches[1]);
+      var m = tMid(e.touches[0], e.touches[1]);
+      applyZoomQ(pinch.startZ * (d / Math.max(1, pinch.startDist)), m.x, m.y);
+    } else if (pan && e.touches.length === 1) {
+      var t = e.touches[0];
+      var dx = t.clientX - pan.x, dy = t.clientY - pan.y;
+      if (Math.abs(dx) > 12 || Math.abs(dy) > 12)
+        pan.moved = true;
+      if (z > 1.05) {
+        e.preventDefault();
+        var vw2 = window.innerWidth || 360;
+        var w2 = wrap.offsetWidth || 0;
+        if (w2 > vw2) {
+          panX = Math.max(0, Math.min(w2 - vw2, pan.px + dx));
+          wrap.style.transform = 'translateX(' + Math.round(panX) + 'px)';
+        }
+        window.scrollTo(0, Math.max(0, pan.st - dy));
+      }
+    }
+  }, { passive: false });
+  document.addEventListener('touchend', function(e){
+    if (e.touches.length < 2) pinch = null;
+    if (e.touches.length === 0) {
+      var ct = (e.changedTouches && e.changedTouches[0]) || null;
+      if (pan && !pan.moved && ct && !tapOnCtl(ct.target)) {
+        var now = Date.now();
+        if (now - lastTapT <= 320
+            && Math.abs(ct.clientX - lastTapX) < 44
+            && Math.abs(ct.clientY - lastTapY) < 44) {
+          if (z > 1.3) applyZoom(1, ct.clientX, ct.clientY);
+          else applyZoom(2.2, ct.clientX, ct.clientY);
+          lastTapT = 0;
+        } else {
+          lastTapT = now; lastTapX = ct.clientX; lastTapY = ct.clientY;
+        }
+      }
+      pan = null;
+    }
+  });
+  document.addEventListener('touchcancel', function(){ pinch = null; pan = null; });
+  window.addEventListener('dblclick', function(e){
+    if (tapOnCtl(e.target)) return;
+    e.preventDefault();
+    if (z > 1.3) applyZoom(1, e.clientX, e.clientY);
+    else applyZoom(2.2, e.clientX, e.clientY);
+  });
+  var updateProgress = function(){
+    if (!pf) return;
+    var m = document.documentElement.scrollHeight - window.innerHeight;
+    var pc = m > 0 ? Math.min(100, Math.max(0, window.scrollY / m * 100)) : 0;
+    pf.style.width = pc + '%';
+    var pl = document.getElementById('plab');
+    if (pl) {
+      var fa = function(v){ return String(v).replace(/[0-9]/g, function(d){ return '۰۱۲۳۴۵۶۷۸۹'.charAt(+d); }); };
+      var txt = fa(Math.round(pc)) + '٪';
+      try {
+        if (typeof curPageIdx === 'function' && typeof stackCount === 'function')
+          txt += ' · ' + fa(curPageIdx() + 1) + '/' + fa(stackCount());
+      } catch (err) {}
+      pl.textContent = txt;
+    }
+  };
+  window.addEventListener('scroll', function(){
+    updateProgress();
+  }, { passive: true });
+  window.addEventListener('resize', function(){
+    if (z !== 1) applyZoom(z);
+    updateProgress();
+    updateFan();
+  });
+  if (window.Neko2D) {
+    try {
+      window.Neko2D.init({
+        scroller: (typeof s !== 'undefined' && s && s !== window && s.scrollTop !== undefined) ? s : null,
+        page: function () { try { return [curPageIdx() + 1, stackCount()]; } catch (err) {} return null; },
+        ut: (typeof UT === 'function') ? UT : null
+      });
+    } catch (err) {}
+  }
+
+  pollTotal();
+  probe();
+  updateProgress();
+})();
+</script>
+</body></html>"""
+
+    def build_reader_html(files, standalone: bool = True):
+
+        import gradio as _gr
+        gv = getattr(_gr, "__version__", "4")
+        major = int(str(gv).split(".")[0] or 4)
+        prefix = "/gradio_api/file=" if major >= 5 else "/file="
+        urls = [prefix + str(p).replace(os.sep, "/") for p in files]
+        if not urls:
+            body = "<div style='text-align:center;opacity:.6;padding:24px'>" + str(TX("app.no_images", "تصویری برای نمایش پیدا نشد.")) + "</div>"
+            if not standalone:
+                return body
+            return (
+                "<!DOCTYPE html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                f"<title>{TX('app.read_title', 'خواندن')}</title></head><body style='background:#000;color:#999'>{body}</body></html>"
+            )
+        try:
+            import zlib as _zlib
+            from PIL import Image as _PILImage
+            _lz = getattr(_PILImage, "LANCZOS", None)
+            if _lz is None:
+                _lz = _PILImage.Resampling.LANCZOS
+            _prev = {}
+            for _p in files:
+                try:
+                    _ps = str(_p)
+                    if _ps.lower().endswith(".gif") or not os.path.isfile(_ps):
+                        continue
+                    _dir, _fn = os.path.split(_ps)
+                    _stem = os.path.splitext(_fn)[0]
+                    _pvd = _dir + "_webprev"
+                    _crc = "%08x" % (_zlib.crc32(_ps.encode("utf-8"))
+                                     & 0xFFFFFFFF)
+                    _pv1 = os.path.join(_pvd, _crc + "_" + _stem + "_v2.jpg")
+                    _pvk = os.path.join(_pvd, _crc + "_" + _stem + "_v2_%d.jpg")
+                    _pvdn = os.path.join(_pvd, _crc + "_" + _stem + "_v2.done")
+                    _mt = os.path.getmtime(_ps)
+                    _done_short = (os.path.isfile(_pv1)
+                                   and os.path.getmtime(_pv1) >= _mt)
+                    _done_tall = (os.path.isfile(_pvdn)
+                                  and os.path.getmtime(_pvdn) >= _mt)
+                    if not (_done_short or _done_tall):
+                        os.makedirs(_pvd, exist_ok=True)
+                        with _PILImage.open(_ps) as _im:
+                            _im = _im.convert("RGB")
+                            if _im.width > 1100:
+                                _im = _im.resize(
+                                    (1100, max(1, round(
+                                        _im.height * 1100.0 / _im.width))),
+                                    _lz)
+                            if _im.height > 2000:
+                                _n = (_im.height + 1999) // 2000
+                                _us = []
+                                for _k in range(_n):
+                                    _chk = _im.crop(
+                                        (0, _k * 2000, _im.width,
+                                         min(_im.height, (_k + 1) * 2000)))
+                                    _fp = _pvk % (_k + 1)
+                                    _chk.save(_fp, format="JPEG", quality=80,
+                                              optimize=True, progressive=True)
+                                    _us.append(prefix
+                                               + _fp.replace(os.sep, "/"))
+                                _prev[_ps] = _us
+                                with open(_pvdn, "wb") as _f:
+                                    _f.write(b"1")
+                            else:
+                                _im.save(_pv1, format="JPEG", quality=80,
+                                         optimize=True, progressive=True)
+                                _prev[_ps] = prefix + _pv1.replace(os.sep, "/")
+                    elif _done_tall:
+                        _us = []
+                        _k = 1
+                        while (_k < 99 and os.path.isfile(_pvk % _k)):
+                            _us.append(prefix
+                                       + (_pvk % _k).replace(os.sep, "/"))
+                            _k += 1
+                        _prev[_ps] = (_us if _us
+                                      else prefix + _pv1.replace(os.sep, "/"))
+                    else:
+                        _prev[_ps] = prefix + _pv1.replace(os.sep, "/")
+                except Exception:
+                    continue
+            if _prev:
+                _urls2 = []
+                for _p, _u in zip(files, urls):
+                    _v = _prev.get(str(_p))
+                    if isinstance(_v, list) and _v:
+                        _urls2.extend(_v)
+                    else:
+                        _urls2.append(_v if _v else _u)
+                urls = _urls2
+        except Exception:
+            pass
+        imgs = "".join(
+            f'<img data-src="{u}" alt="" draggable="false">'
+            for u in urls
+        )
+        title = os.path.basename(os.path.dirname(files[0])) or "مانهوا"
+        title_esc = (
+            str(title).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;")
+        )
+        css = (
+            "#rtryChip{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(24px);"
+            "z-index:70;display:flex;align-items:center;gap:8px;background:rgba(18,18,22,.96);"
+            "color:#fff;border:1px solid #2f2f36;border-radius:999px;padding:10px 18px;"
+            "font-family:inherit;font-size:.92rem;font-weight:700;cursor:pointer;opacity:0;"
+            "pointer-events:none;transition:opacity .2s ease-out,transform .2s ease-out;"
+            "box-shadow:0 6px 22px rgba(0,0,0,.65);-webkit-tap-highlight-color:transparent;user-select:none}"
+            "#rtryChip.show{opacity:1;pointer-events:auto;transform:translateX(-50%) translateY(0)}"
+            "#rtryChip:active{transform:translateX(-50%) translateY(0) scale(.94)}"
+            "#rtryChip .sp{display:inline-block;font-size:1.08rem;line-height:1}"
+            "#rtryChip.busy .sp{animation:rtryS 1s linear infinite}"
+            "@keyframes rtryS{to{transform:rotate(360deg)}}"
+            "*{box-sizing:border-box;margin:0;padding:0}"
+            "html,body{background:#000;color:#e8e6e1;font-family:system-ui,-apple-system,sans-serif;"
+            "overscroll-behavior-y:contain;-webkit-user-select:none;user-select:none;touch-action:pan-y}"
+            ".rdr{background:#000;direction:ltr}"
+            ".rdr-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 10px;"
+            "background:#0c0c0e;border-bottom:1px solid #232326;position:sticky;top:0;"
+            "z-index:10;transform:translateZ(0);backface-visibility:hidden;will-change:transform}"
+            ".rdr-btn{background:#161619;color:#e8e6e1;border:1px solid #2a2a2e;border-radius:8px;"
+            "padding:8px 12px;font-size:.95rem;cursor:pointer;font-family:inherit;"
+            "min-width:40px;min-height:40px;touch-action:manipulation;-webkit-tap-highlight-color:transparent}"
+            ".rdr-btn:active{background:#2a2a30}"
+            ".rdr-btn.fs{background:#ff4a3d;border-color:#ff4a3d;color:#fff;font-weight:700}"
+            ".rdr-title{flex:1 1 120px;color:#97948c;font-size:.8rem;white-space:nowrap;"
+            "overflow:hidden;text-overflow:ellipsis;text-align:right;direction:rtl;min-width:0}"
+            ".rdrS{position:relative;background:#000;overflow-x:clip}"
+            ".rdrC{margin:0 auto;max-width:min(100%,900px);width:100%}"
+            ".rdrC img{display:block;width:100%;height:auto;max-width:none;user-select:none;"
+            "-webkit-user-drag:none;pointer-events:none;"
+            "background:#0b0b0d}"
+            ".rdr-progress{position:fixed;bottom:0;left:0;right:0;height:3px;background:#1a1a1c;z-index:3}"
+            ".rdrB{height:100%;width:0;background:linear-gradient(90deg,#ff4a3d,#ff8a5e)}"
+            ".prog-lab{position:fixed;bottom:9px;left:50%;transform:translateX(-50%);background:rgba(10,10,12,.85);border:1px solid #2a2a2e;color:#ffcf9e;border-radius:9px;padding:2px 10px;font-size:.68rem;font-variant-numeric:tabular-nums;z-index:4;pointer-events:none;white-space:nowrap;direction:rtl}"
+            ".zlv{color:#97948c;font-size:.8rem;min-width:44px;text-align:center;font-variant-numeric:tabular-nums}"
+            "#fab{position:fixed;z-index:60;left:50%;bottom:26px;width:60px;height:60px;margin-left:-30px;"
+            "border-radius:50%;background:#161619;border:2px solid #ff4a3d;color:#fff;font-family:inherit;"
+            "font-size:.82rem;font-weight:700;cursor:pointer;display:flex;align-items:center;"
+            "justify-content:center;touch-action:none;box-shadow:0 6px 20px rgba(0,0,0,.6);"
+            "-webkit-tap-highlight-color:transparent;user-select:none}"
+            "#fab:active{transform:scale(.93)}"
+            "#fab.open{background:#2c1210;color:#ffb3ab;font-size:1.2rem}"
+            ".fbtn{position:fixed;z-index:59;width:58px;height:58px;border-radius:50%;background:#1c1c20;"
+            "border:2px solid #2e2e33;color:#e8e6e1;font-family:inherit;font-size:.6rem;font-weight:700;"
+            "cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;"
+            "gap:1px;touch-action:manipulation;-webkit-tap-highlight-color:transparent;"
+            "box-shadow:0 4px 14px rgba(0,0,0,.55);opacity:0;pointer-events:none;transform:scale(.3);"
+            "transition:opacity .15s ease-out,transform .15s ease-out,left .15s linear,top .15s linear}"
+            ".fbtn.show{opacity:1;pointer-events:auto;transform:scale(1)}"
+            ".fbtn .ic{font-size:1.05rem;line-height:1.1}"
+            ".fbtn.on{border-color:#3a8bff;background:#101f38;color:#fff}"
+            "#seek{position:fixed;left:0;right:0;top:40%;z-index:58;display:none;padding:12px 8px 8px;"
+            "direction:ltr;background:rgba(8,8,10,.86)}"
+            "#seek.show{display:block}"
+            "#seek .rail{position:relative;height:44px;display:flex;align-items:center;justify-content:space-between}"
+            "#seek .line{position:absolute;left:48px;right:48px;top:50%;height:4px;margin-top:-2px;"
+            "border-radius:2px;background:#33333a}"
+            "#seek .fill{position:absolute;left:48px;top:50%;height:4px;margin-top:-2px;border-radius:2px;"
+            "background:linear-gradient(90deg,#ff4a3d,#ff8a5e);width:0}"
+            "#seek .th{position:absolute;top:50%;left:48px;width:28px;height:28px;border-radius:50%;"
+            "background:#fff;border:3px solid #ff4a3d;transform:translate(-50%,-50%);cursor:grab;"
+            "touch-action:none;z-index:2}"
+            "#seek .th:active{cursor:grabbing}"
+            "#seek .bub{position:absolute;top:4px;left:48px;transform:translateX(-50%);background:#161619;"
+            "border:1px solid #2a2a2e;color:#fff;border-radius:8px;padding:3px 10px;font-size:.78rem;"
+            "white-space:nowrap;direction:rtl;font-variant-numeric:tabular-nums;pointer-events:none}"
+            ".snav{width:42px;height:42px;border-radius:50%;background:#161619;border:1px solid #2a2a2e;"
+            "color:#e8e6e1;font-size:1.15rem;cursor:pointer;flex:none;touch-action:manipulation;"
+            "-webkit-tap-highlight-color:transparent;z-index:2}"
+            ".snav:active{background:#2a2a30}"
+            "#seek .rlab{display:flex;justify-content:space-between;direction:rtl;color:#8b8880;"
+            "font-size:.68rem;padding:0 48px;margin-top:2px}"
+            "@media (max-width:480px){"
+            ".rdr-bar{gap:4px;padding:6px 8px}"
+            ".rdr-btn{padding:7px 10px;font-size:.9rem;min-width:36px}"
+            ".rdr-title{font-size:.72rem;order:10;flex:1 1 100%;text-align:center}"
+            "}"
+            ""
+        )
+        js = r"""
+(function(){
+  const root = document.getElementById('manga_rdr');
+  if (!root) return;
+  const c = root.querySelector('.rdrC');
+  const bar = root.querySelector('.zlv');
+  const prog = root.querySelector('.rdrB');
+  if (!c) return;
+  const PH1 = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  let z = 1, panX = 0;
+  const MIN = 0.5, MAX = 4;
+  const baseWidth = () => Math.max(200, Math.min(900, window.innerWidth || 360));
+  const applyZoom = (nz, cx, cy) => {
+    nz = Math.min(MAX, Math.max(MIN, +nz || 1));
+    const vw = window.innerWidth || 360;
+    const sx = (typeof cx === 'number') ? cx : (vw / 2);
+    const sy = (typeof cy === 'number') ? cy : (window.innerHeight / 2);
+    const r0 = c.getBoundingClientRect();
+    const topDoc = r0.top + window.scrollY;
+    const oldW = Math.max(1, r0.width || 1);
+    const frX = Math.max(0, Math.min(1, (sx - r0.left) / oldW));
+    const relY = (window.scrollY + sy - topDoc) / Math.max(0.01, z);
+    z = nz;
+    const newW = Math.round(baseWidth() * z);
+    c.style.maxWidth = 'none';
+    c.style.width = newW + 'px';
+    c.style.marginLeft = 'auto';
+    c.style.marginRight = 'auto';
+    if (newW > vw) {
+      const r1 = c.getBoundingClientRect();
+      const wantLeft = sx - frX * newW;
+      panX = Math.max(0, Math.min(newW - vw, panX + (wantLeft - r1.left)));
+      c.style.transform = 'translateX(' + Math.round(panX) + 'px)';
+    } else {
+      panX = 0;
+      c.style.transform = '';
+    }
+    window.scrollTo(0, Math.max(0, topDoc + relY * z - sy));
+    if (bar) bar.textContent = Math.round(z * 100) + '%';
+    root.dataset.zoom = String(z);
+  };
+  const setZoom = (nz) => applyZoom(nz);
+  const zoomBy = (f, cx, cy) => applyZoom(z * f, cx, cy);
+  const idbOK = (() => { try { return !!window.indexedDB; } catch (err) { return false; } })();
+  let _db = null;
+  const idb = () => {
+    if (!idbOK) return Promise.resolve(null);
+    if (_db) return Promise.resolve(_db);
+    return new Promise((res) => {
+      try {
+        const q = indexedDB.open('mangaLiveCache', 1);
+        q.onupgradeneeded = (e) => {
+          const d = e.target.result;
+          if (!d.objectStoreNames.contains('imgs')) d.createObjectStore('imgs');
+          if (!d.objectStoreNames.contains('ovls')) d.createObjectStore('ovls');
+        };
+        q.onsuccess = (e) => { _db = e.target.result; res(_db); };
+        q.onerror = () => res(null);
+        q.onblocked = () => res(null);
+      } catch (err) { res(null); }
+    });
+  };
+  const idbGet = (st, k) => idb().then((d) => {
+    if (!d) return undefined;
+    return new Promise((res) => {
+      try {
+        const t = d.transaction(st, 'readonly').objectStore(st).get(k);
+        t.onsuccess = () => res(t.result);
+        t.onerror = () => res(undefined);
+      } catch (err) { res(undefined); }
+    });
+  });
+  let _pruneBusy = false;
+  const idbPut = (st, k, v) => idb().then((d) => {
+    if (!d) return;
+    try {
+      const tx = d.transaction(st, 'readwrite');
+      tx.objectStore(st).put(v, k);
+      tx.oncomplete = () => { if (st === 'imgs' && !_pruneBusy && Math.random() < 0.1) pruneOld(); };
+    } catch (err) {}
+  });
+  const pruneOld = () => {
+    _pruneBusy = true;
+    idb().then((d) => {
+      if (!d) { _pruneBusy = false; return; }
+      try {
+        const rq = d.transaction('imgs', 'readonly').objectStore('imgs').count();
+        rq.onsuccess = () => {
+          const n = rq.result;
+          if (n < 1600) { _pruneBusy = false; return; }
+          const cur = d.transaction('imgs', 'readonly').objectStore('imgs').openCursor();
+          const items = [];
+          cur.onsuccess = (e) => {
+            const c2 = e.target.result;
+            if (c2) { items.push([c2.key, (c2.value && c2.value.t) || 0]); c2.continue(); }
+            else {
+              items.sort((a, b) => a[1] - b[1]);
+              try {
+                const tx2 = d.transaction('imgs', 'readwrite');
+                items.slice(0, Math.max(0, n - 1200)).forEach((it) => {
+                  tx2.objectStore('imgs').delete(it[0]);
+                });
+              } catch (err) {}
+              _pruneBusy = false;
+            }
+          };
+        };
+        rq.onerror = () => { _pruneBusy = false; };
+      } catch (err) { _pruneBusy = false; }
+    });
+  };
+  const abs = (u) => { try { return new URL(u, location.href).href; } catch (err) { return u; } };
+  const blobMem = new Map(), blobFail = new Map();
+  const imgGet = (u) => {
+    if (blobMem.has(u)) return Promise.resolve(blobMem.get(u));
+    if (blobFail.has(u) && (Date.now() - blobFail.get(u)) < 8000) return Promise.reject(0);
+    return idbGet('imgs', u).then((h) => {
+      if (h && h.b) { const u2 = URL.createObjectURL(h.b); blobMem.set(u, u2); return u2; }
+      return null;
+    }).then((b) => {
+      if (b) return b;
+      return fetch(u).then((r) => { if (!r.ok) throw 0; return r.blob(); })
+        .then((b2) => {
+          idbPut('imgs', u, { b: b2, t: Date.now() });
+          const u3 = URL.createObjectURL(b2);
+          blobMem.set(u, u3);
+          return u3;
+        })
+        .catch((err) => { blobFail.set(u, Date.now()); throw err; });
+    });
+  };
+  const mgIO = ('IntersectionObserver' in window) ? new IntersectionObserver((es) => {
+    for (const en of es) {
+      const im = en.target;
+      if (en.isIntersecting) {
+        const r = im.dataset.src || '';
+        if (r && !im.__infl && im.getAttribute('src') !== im.__cur) {
+          if (im.__blob) { im.__cur = im.__blob; im.setAttribute('src', im.__blob); }
+          else {
+            im.__infl = 1;
+            imgGet(r).then((u) => {
+              im.__infl = 0; im.__blob = u; im.__cur = u;
+              im.setAttribute('src', u);
+            }).catch(() => {
+              im.__infl = 0; im.__cur = r;
+              im.setAttribute('src', r);
+            });
+          }
+        }
+      } else if (im.naturalWidth > 1 && im.naturalHeight > 1) {
+        try { im.style.aspectRatio = im.naturalWidth + '/' + im.naturalHeight; } catch (err) {}
+        if (im.getAttribute('src') !== PH1) im.setAttribute('src', PH1);
+      }
+    }
+  }, { rootMargin: '220% 0px 220% 0px' }) : null;
+  try {
+    c.querySelectorAll('img[data-src]').forEach((im) => {
+      im.setAttribute('src', PH1);
+      im.decoding = 'async';
+      if (mgIO) mgIO.observe(im);
+      else {
+        imgGet(im.dataset.src).then((u) => { im.setAttribute('src', u); })
+          .catch(() => { im.setAttribute('src', im.dataset.src); });
+      }
+    });
+  } catch (err) {}
+  const rtryChip = document.createElement('button');
+  rtryChip.type = 'button';
+  rtryChip.id = 'rtryChip';
+  rtryChip.innerHTML = '<span class="sp">&#8635;</span><span class="tx">' + UT('rdr.retry', 'تلاش دوباره') + '</span>';
+  try { document.body.appendChild(rtryChip); } catch (err) {}
+  const RTRY_L = [800, 2000, 4000, 8000, 15000];
+  let rtryBusy = 0, rtryBad = 0;
+  const rtryState = (cls, txt) => {
+    try {
+      rtryChip.className = cls;
+      rtryChip.querySelector('.tx').textContent = txt;
+    } catch (err) {}
+  };
+  const rtrySync = () => {
+    if (rtryBusy > 0) rtryState('show busy', UT('rdr.retrying', 'در حال تلاش…'));
+    else if (rtryBad > 0) rtryState('show', UT('rdr.retry', 'تلاش دوباره'));
+    else rtryState('', UT('rdr.retry', 'تلاش دوباره'));
+  };
+  const rtryKick = (im, now) => {
+    if (im.__ok || im.__rl) return;
+    if (im.__pend) { im.__pend = 0; rtryBusy--; }
+    const src = im.dataset.src || '';
+    if (!src) return;
+    const rung = im.__run || 0;
+    if (rung >= RTRY_L.length) {
+      if (!im.__bad) { im.__bad = 1; rtryBad++; }
+      rtrySync();
+      return;
+    }
+    im.__rl = 1; rtryBusy++;
+    im.__run = rung + 1;
+    rtrySync();
+    const d = (now && rung === 0) ? 0
+      : RTRY_L[rung] * (0.75 + Math.random() * 0.5);
+    setTimeout(() => {
+      im.__rl = 0;
+      if (im.__ok) { rtrySync(); return; }
+      const key = (rung === 0) ? src
+        : src + (src.indexOf('?') >= 0 ? '&' : '?') + '_mr=' + Date.now();
+      im.__key = key;
+      try { blobFail.delete(src); blobFail.delete(key); } catch (err) {}
+      im.__pend = 1;
+      im.__infl = 1;
+      imgGet(key).then((u) => {
+        im.__infl = 0;
+        if (im.__ok) {
+          if (im.__pend) { im.__pend = 0; rtryBusy--; }
+          rtrySync(); return;
+        }
+        im.__blob = u; im.__cur = u;
+        im.setAttribute('src', u);
+      }).catch(() => {
+        im.__infl = 0;
+        if (im.__ok) {
+          if (im.__pend) { im.__pend = 0; rtryBusy--; }
+          rtrySync(); return;
+        }
+        im.__cur = key;
+        im.setAttribute('src', key);
+      });
+      rtrySync();
+    }, d);
+  };
+  c.querySelectorAll('img[data-src]').forEach((im) => {
+    im.addEventListener('load', () => {
+      if (im.__ok || im.getAttribute('src') === PH1) return;
+      im.__ok = 1;
+      if (im.__pend) { im.__pend = 0; rtryBusy--; }
+      if (im.__bad) { im.__bad = 0; rtryBad--; }
+      try {
+        blobFail.delete(im.dataset.src);
+        if (im.__key) blobFail.delete(im.__key);
+      } catch (err) {}
+      rtrySync();
+    });
+    im.addEventListener('error', () => {
+      if (im.__ok || im.getAttribute('src') === PH1) return;
+      rtryKick(im);
+    });
+  });
+  rtryChip.addEventListener('click', () => {
+    let n = 0;
+    c.querySelectorAll('img[data-src]').forEach((im) => {
+      if (im.__ok || !im.__run) return;
+      im.__run = 0;
+      n++;
+      rtryKick(im, true);
+    });
+    if (n > 0) rtryState('show busy', UT('rdr.retrying', 'در حال تلاش…'));
+  });
+  window.addEventListener('online', () => {
+    c.querySelectorAll('img[data-src]').forEach((im) => {
+      if (im.__ok || !im.__run) return;
+      im.__run = 0;
+      rtryKick(im, true);
+    });
+  });
+  root.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn || !root.contains(btn)) return;
+    e.preventDefault();
+    const act = btn.getAttribute('data-act');
+    if (act === 'close') {
+      try {
+        const isFs = document.fullscreenElement || document.webkitFullscreenElement;
+        if (isFs) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+      } catch (err) {}
+      try { window.close(); } catch (err) {}
+      try { if (history.length > 1) history.back(); } catch (err) {}
+      return;
+    }
+    if (act === 'zoom-in') zoomBy(1.25);
+    else if (act === 'zoom-out') zoomBy(0.8);
+    else if (act === 'zoom-fit') setZoom(1);
+    else if (act === 'fs') { toggleFs(); }
+  });
+  window.addEventListener('wheel', (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    zoomBy(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX, e.clientY);
+  }, { passive: false });
+  window.addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    if (z > 1.3) setZoom(1);
+    else zoomBy(2.2, e.clientX, e.clientY);
+  });
+  let pinch = null, pan = null, lastTap = 0, lastTapX = 0, lastTapY = 0;
+  const dist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  const mid = (a, b) => ({ x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 });
+  const tapOnCtl = (t) => {
+    try { return !!(t && t.closest && t.closest('button, a, input, select, textarea, .rdr-btn')); }
+    catch (err) { return false; }
+  };
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 2) {
+      pinch = { startDist: dist(e.touches[0], e.touches[1]), startZ: z };
+      pan = null;
+    } else if (e.touches.length === 1) {
+      pan = { x: e.touches[0].clientX, y: e.touches[0].clientY,
+              st: window.scrollY, px: panX, moved: false };
+    }
+  }, { passive: true });
+  document.addEventListener('touchmove', (e) => {
+    if (pinch && e.touches.length === 2) {
+      e.preventDefault();
+      const d = dist(e.touches[0], e.touches[1]);
+      const m = mid(e.touches[0], e.touches[1]);
+      applyZoom(pinch.startZ * (d / Math.max(1, pinch.startDist)), m.x, m.y);
+    } else if (pan && e.touches.length === 1) {
+      const t1 = e.touches[0];
+      const dx = t1.clientX - pan.x, dy = t1.clientY - pan.y;
+      if (Math.abs(dx) > 12 || Math.abs(dy) > 12)
+        pan.moved = true;
+      if (z > 1.05) {
+        e.preventDefault();
+        const vw2 = window.innerWidth || 360;
+        const w2 = c.offsetWidth || 0;
+        if (w2 > vw2) {
+          panX = Math.max(0, Math.min(w2 - vw2, pan.px + dx));
+          c.style.transform = 'translateX(' + Math.round(panX) + 'px)';
+        }
+        window.scrollTo(0, Math.max(0, pan.st - dy));
+      }
+    }
+  }, { passive: false });
+  document.addEventListener('touchend', (e) => {
+    if (e.touches.length < 2) pinch = null;
+    if (e.touches.length === 0) {
+      const ct = (e.changedTouches && e.changedTouches[0]) || null;
+      if (pan && !pan.moved && ct && !tapOnCtl(ct.target)) {
+        const now = Date.now();
+        if (now - lastTap <= 320
+            && Math.abs(ct.clientX - lastTapX) < 44
+            && Math.abs(ct.clientY - lastTapY) < 44) {
+          if (z > 1.3) setZoom(1);
+          else zoomBy(2.2, ct.clientX, ct.clientY);
+          lastTap = 0;
+        } else {
+          lastTap = now; lastTapX = ct.clientX; lastTapY = ct.clientY;
+        }
+      }
+      pan = null;
+    }
+  });
+  document.addEventListener('touchcancel', () => { pinch = null; pan = null; });
+  const updateProgress = () => {
+    if (!prog) return;
+    const m = document.documentElement.scrollHeight - window.innerHeight;
+    const pc = m > 0 ? Math.min(100, Math.max(0, window.scrollY / m * 100)) : 0;
+    prog.style.width = pc + '%';
+    const pl = document.getElementById('progLab');
+    if (pl) {
+      const fa = (v) => String(v).replace(/[0-9]/g, (d) => '\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9'[+d]);
+      let txt = fa(Math.round(pc)) + '\u066a';
+      try {
+        if (typeof stackCount === 'function' && typeof curPageIdx === 'function')
+          txt += ' \u00b7 ' + fa(curPageIdx() + 1) + '/' + fa(stackCount());
+      } catch (err) {}
+      pl.textContent = txt;
+    }
+  };
+  window.addEventListener('scroll', () => { updateProgress(); updateSeekPos(); }, { passive: true });
+  window.addEventListener('resize', () => { if (z !== 1) applyZoom(z); updateProgress(); updateFan(); updateSeekPos(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      try {
+        const isFs = document.fullscreenElement || document.webkitFullscreenElement;
+        if (isFs) { (document.exitFullscreen || document.webkitExitFullscreen).call(document); return; }
+      } catch (err) {}
+      try { window.close(); } catch (err) {}
+    } else if (e.key === '+' || e.key === '=') zoomBy(1.15);
+    else if (e.key === '-' || e.key === '_') zoomBy(0.87);
+    else if (e.key === '0') setZoom(1);
+    else if (e.key === 'f' || e.key === 'F') {
+      toggleFs();
+    }
+  });
+  const toggleFs = () => {
+    try {
+      const isFs = document.fullscreenElement || document.webkitFullscreenElement
+                || document.mozFullScreenElement || document.msFullscreenElement;
+      if (isFs) {
+        (document.exitFullscreen || document.webkitExitFullscreen
+         || document.mozCancelFullScreen || document.msExitFullscreen).call(document);
+        return;
+      }
+    } catch (err) {}
+    try {
+      const el = document.documentElement;
+      const req = el.requestFullscreen || el.webkitRequestFullscreen
+               || el.mozRequestFullScreen || el.msRequestFullscreen;
+      if (req) {
+        const _pr = req.call(el);
+        if (_pr && _pr.catch) _pr.catch(() => { try { req.call(root); } catch (e2) {} });
+      }
+    } catch (err) {
+      try {
+        const req2 = root.requestFullscreen || root.webkitRequestFullscreen;
+        if (req2) req2.call(root);
+      } catch (err2) {}
+    }
+  };
+  const _fsOn = () => !!(document.fullscreenElement || document.webkitFullscreenElement
+                       || document.mozFullScreenElement || document.msFullscreenElement);
+  const _fsEngage = () => {
+    try {
+      const el = document.documentElement;
+      const req = el.requestFullscreen || el.webkitRequestFullscreen
+               || el.mozRequestFullScreen || el.msRequestFullscreen;
+      if (req) {
+        const _pr = req.call(el);
+        if (_pr && _pr.catch) _pr.catch(() => { try { req.call(root); } catch (e2) {} });
+        return true;
+      }
+    } catch (err) {
+      try {
+        const req2 = root.requestFullscreen || root.webkitRequestFullscreen;
+        if (req2) req2.call(root);
+      } catch (err2) {}
+    }
+    return false;
+  };
+  const _fsFirstGesture = () => {
+    try {
+      if (_fsOn()) { _fsStopListen(); return; }
+      _fsEngage();
+      setTimeout(_fsStopListen, 0);
+    } catch (e) { _fsStopListen(); }
+  };
+  const _fsStopListen = () => {
+    try {
+      document.removeEventListener('pointerdown', _fsFirstGesture);
+      document.removeEventListener('touchstart', _fsFirstGesture);
+      document.removeEventListener('keydown', _fsFirstGesture);
+    } catch (e) {}
+  };
+  try { toggleFs(); } catch (e) {}
+  try {
+    if (!_fsOn()) {
+      // پنجرهٔ popup از خودش اجازهٔ فول‌اسکرین بدون ژست ندارد؛
+      // اولین لمس/کلیک/کلید کاربر همان لحظه فول‌اسکرین میکند (تا ۲ دقیقه).
+      document.addEventListener('pointerdown', _fsFirstGesture, { passive: true });
+      document.addEventListener('touchstart', _fsFirstGesture, { passive: true });
+      document.addEventListener('keydown', _fsFirstGesture, { passive: true });
+      setTimeout(_fsStopListen, 120000);
+    }
+  } catch (e) {}
+  const fab = document.getElementById('fab');
+  let fanState = 0;
+  const fanDefs = [
+    { key: 'zin', ic: '+', lb: UT('rdr.zin', 'نزدیک') },
+    { key: 'zout', ic: '\u2212', lb: UT('rdr.zout', 'دور') },
+    { key: 'zfit', ic: '\u2194', lb: UT('rdr.zfit', 'پهنا') },
+    { key: 'fs', ic: '\u26f6', lb: UT('rdr.zfs', 'تمام') },
+    { key: 'seek', ic: '\u21c4', lb: UT('rdr.zseek', 'صفحه‌ها') }
+  ];
+  const fans = fanDefs.map((def) => {
+    const fb = document.createElement('button');
+    fb.type = 'button';
+    fb.className = 'fbtn';
+    fb.innerHTML = '<span class="ic"></span><span class="lb"></span>';
+    fb.setAttribute('data-k', def.key);
+    document.body.appendChild(fb);
+    fb.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const k = fb.getAttribute('data-k');
+      if (k === 'zin') zoomBy(1.25);
+      else if (k === 'zout') zoomBy(0.8);
+      else if (k === 'zfit') setZoom(1);
+      else if (k === 'fs') {
+        toggleFs();
+      }
+      else if (k === 'seek') {
+        fanState = (fanState === 2) ? 1 : 2;
+        updateFan();
+        updateSeekVis();
+        return;
+      }
+      updateFan();
+    });
+    return fb;
+  });
+  const placeFabXY = (cx, cy) => {
+    const r = 30;
+    const x = Math.min(Math.max(cx, r + 4), window.innerWidth - r - 4);
+    const y = Math.min(Math.max(cy, r + 46), window.innerHeight - r - 8);
+    fab.style.left = (x - r) + 'px';
+    fab.style.top = (y - r) + 'px';
+    fab.style.right = 'auto';
+    fab.style.bottom = 'auto';
+    fab.style.marginLeft = '0';
+  };
+  try {
+    const sp = JSON.parse(localStorage.getItem('mangaRdrFab') || 'null');
+    if (sp && typeof sp.x === 'number') placeFabXY(sp.x, sp.y);
+  } catch (err) {}
+  let fdrag = null;
+  fab.addEventListener('pointerdown', (e) => {
+    fdrag = { x: e.clientX, y: e.clientY, moved: false };
+    try { fab.setPointerCapture(e.pointerId); } catch (err) {}
+    e.preventDefault();
+  });
+  fab.addEventListener('pointermove', (e) => {
+    if (!fdrag) return;
+    const dx = e.clientX - fdrag.x, dy = e.clientY - fdrag.y;
+    if (!fdrag.moved && Math.hypot(dx, dy) > 10) fdrag.moved = true;
+    if (fdrag.moved) {
+      fdrag.x = e.clientX; fdrag.y = e.clientY;
+      placeFabXY(e.clientX, e.clientY);
+      updateFan();
+    }
+  });
+  const fabUp = () => {
+    if (!fdrag) return;
+    const moved = fdrag.moved;
+    fdrag = null;
+    if (moved) {
+      try {
+        const fr = fab.getBoundingClientRect();
+        localStorage.setItem('mangaRdrFab',
+          JSON.stringify({ x: fr.left + fr.width / 2, y: fr.top + fr.height / 2 }));
+      } catch (err) {}
+      return;
+    }
+    fanState = fanState ? 0 : 1;
+    updateFan();
+    updateSeekVis();
+  };
+  fab.addEventListener('pointerup', fabUp);
+  fab.addEventListener('pointercancel', () => { fdrag = null; });
+  const fanPositions = () => {
+    const fr = fab.getBoundingClientRect();
+    const cx = fr.left + fr.width / 2, cy = fr.top + fr.height / 2;
+    const n = fans.length;
+    const bis = Math.atan2(window.innerHeight / 2 - cy,
+                          window.innerWidth / 2 - cx);
+    const step = Math.min(40 * Math.PI / 180, 2.6 / Math.max(1, n - 1));
+    const half = step * (n - 1) / 2;
+    const R = Math.min(104, Math.max(84, window.innerWidth * 0.16));
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const a = bis - half + i * step;
+      pts.push({ x: cx + Math.cos(a) * R, y: cy + Math.sin(a) * R });
+    }
+    const fabPt = { x: cx, y: cy };
+    const sep = (pa, pb, w) => {
+      const dx = pb.x - pa.x, dy = pb.y - pa.y;
+      const ox = 68 - Math.abs(dx), oy = 68 - Math.abs(dy);
+      if (ox > 0 && oy > 0) {
+        if (ox <= oy) {
+          const s = (dx >= 0 ? 1 : -1) * ox * w;
+          pa.x -= s; pb.x += s;
+        } else {
+          const s = (dy >= 0 ? 1 : -1) * oy * w;
+          pa.y -= s; pb.y += s;
+        }
+        return true;
+      }
+      return false;
+    };
+    for (let it = 0; it < 20; it++) {
+      let moved = false;
+      for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++)
+        if (sep(pts[i], pts[j], 0.3)) moved = true;
+      for (let i = 0; i < n; i++) {
+        const dx = pts[i].x - fabPt.x, dy = pts[i].y - fabPt.y;
+        const ox = 74 - Math.abs(dx), oy = 74 - Math.abs(dy);
+        if (ox > 0 && oy > 0) {
+          if (ox <= oy) pts[i].x += (dx >= 0 ? 1 : -1) * ox;
+          else pts[i].y += (dy >= 0 ? 1 : -1) * oy;
+          moved = true;
+        }
+      }
+      for (const p of pts) {
+        p.x = Math.min(Math.max(p.x, 32), window.innerWidth - 32);
+        p.y = Math.min(Math.max(p.y, 76), window.innerHeight - 32);
+      }
+      if (!moved) break;
+    }
+    return pts;
+  };
+  function updateFan() {
+    const pts = fanPositions();
+    const show = fanState >= 1;
+    fab.textContent = show ? UT('rdr.close', '\u2715') : UT('rdr.menu', 'منو');
+    fab.classList.toggle('open', show);
+    for (let i = 0; i < fans.length; i++) {
+      const fb = fans[i], def = fanDefs[i];
+      fb.style.left = (pts[i].x - 29) + 'px';
+      fb.style.top = (pts[i].y - 29) + 'px';
+      fb.querySelector('.ic').textContent = def.ic;
+      fb.querySelector('.lb').textContent = def.lb;
+      fb.classList.toggle('show', show);
+    }
+  }
+  const seek = document.getElementById('seek'),
+        sth = document.getElementById('sth'),
+        sfill = document.getElementById('sfill'),
+        sbub = document.getElementById('sbub'),
+        rail = document.getElementById('rail');
+  const stackCount = () => Math.max(1, c.children.length);
+  const curPageIdx = () => {
+    let best = 0;
+    for (let i = 0; i < c.children.length; i++) {
+      const ch = c.children[i];
+      if (ch.getBoundingClientRect().top <= window.innerHeight * 0.35) best = i;
+      else break;
+    }
+    return best;
+  };
+  const goToPage = (idx) => {
+    const n = c.children.length;
+    idx = Math.max(0, Math.min(n - 1, idx));
+    const ch = c.children[idx];
+    if (!ch) return;
+    window.scrollTo(0, Math.max(0, ch.getBoundingClientRect().top + window.scrollY - 54));
+  };
+  const setSeekFrac = (f) => {
+    const n = stackCount();
+    const pg = Math.min(n, Math.max(1, Math.round(f * (n - 1)) + 1));
+    const w = Math.max(0, rail.clientWidth - 96);
+    const x = 48 + f * w;
+    sth.style.left = x + 'px';
+    sfill.style.width = (f * w) + 'px';
+    sbub.style.left = x + 'px';
+    sbub.textContent = UT('rdr.page', 'صفحهٔ ') + String(pg).replace(/\d/g, (d) => '\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9'[+d]) + UT('rdr.of', ' از ') + String(n).replace(/\d/g, (d) => '\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9'[+d]);
+    return pg;
+  };
+  const updateSeekPos = () => {
+    if (!seek.classList.contains('show')) return;
+    const n = stackCount();
+    setSeekFrac(n > 1 ? Math.min(n - 1, curPageIdx()) / (n - 1) : 0);
+  };
+  const updateSeekVis = () => {
+    seek.classList.toggle('show', fanState === 2);
+    if (fanState === 2) updateSeekPos();
+  };
+  let sdrag = false, sraf = 0;
+  const seekFromX = (cx) => {
+    const r = rail.getBoundingClientRect();
+    const w = Math.max(1, r.width - 96);
+    const f = Math.min(1, Math.max(0, (cx - r.left - 48) / w));
+    const pg = setSeekFrac(f);
+    if (!sraf) sraf = requestAnimationFrame(() => {
+      sraf = 0;
+      goToPage(pg - 1);
+    });
+  };
+  sth.addEventListener('pointerdown', (e) => {
+    sdrag = true;
+    try { sth.setPointerCapture(e.pointerId); } catch (err) {}
+    e.preventDefault();
+  });
+  sth.addEventListener('pointermove', (e) => { if (sdrag) seekFromX(e.clientX); });
+  sth.addEventListener('pointerup', () => { sdrag = false; });
+  sth.addEventListener('pointercancel', () => { sdrag = false; });
+  rail.addEventListener('pointerdown', (e) => {
+    if (e.target === sth) return;
+    if (e.target.closest && e.target.closest('.snav')) return;
+    seekFromX(e.clientX);
+  });
+  document.getElementById('sprev').addEventListener('click', () => {
+    goToPage(curPageIdx() - 1); updateSeekPos();
+  });
+  document.getElementById('snext').addEventListener('click', () => {
+    goToPage(curPageIdx() + 1); updateSeekPos();
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (fanState === 0) return;
+    if (e.target === fab || fab.contains(e.target)) return;
+    for (let i = 0; i < fans.length; i++)
+      if (fans[i].contains(e.target)) return;
+    if (seek.contains(e.target)) return;
+    fanState = 0;
+    updateFan();
+    updateSeekVis();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { fanState = 0; updateFan(); updateSeekVis(); }
+  });
+  if (window.Neko2D) {
+    try {
+      window.Neko2D.init({
+        scroller: (typeof s !== 'undefined' && s && s !== window && s.scrollTop !== undefined) ? s : null,
+        page: function () { try { return [curPageIdx() + 1, stackCount()]; } catch (err) {} return null; },
+        ut: (typeof UT === 'function') ? UT : null
+      });
+    } catch (err) {}
+  }
+  updateProgress();
+})();
+"""
+
+        page = (
+            "<!DOCTYPE html>\n"
+            '<html lang="fa" dir="rtl">\n'
+            "<head>\n"
+            '<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes">\n'
+            '<meta name="apple-mobile-web-app-capable" content="yes">\n'
+            f"<title>{title_esc}</title>\n"
+            f"<style>{css}</style>\n"
+            + _ui_t_head() +
+            "</head>\n"
+            "<body>\n"
+            '<div class="rdr" id="manga_rdr" data-zoom="1">\n'
+            '  <div class="rdrS">\n'
+            '    <div class="rdr-bar">\n'
+            '      <button type="button" class="rdr-btn" data-act="close" title="بستن">✕</button>\n'
+            f'      <div class="rdr-title">{title_esc}</div>\n'
+            '      <button type="button" class="rdr-btn" data-act="zoom-out" title="دور">−</button>\n'
+            '      <span class="zlv">100%</span>\n'
+            '      <button type="button" class="rdr-btn" data-act="zoom-in" title="نزدیک">+</button>\n'
+            '      <button type="button" class="rdr-btn" data-act="zoom-fit" title="پهنای صفحه">پهنا</button>\n'
+            "    </div>\n"
+            f'    <div class="rdrC">{imgs}</div>\n'
+            "  </div>\n"
+            '  <div class="prog-lab" id="progLab" dir="rtl"></div>\n'
+            '  <div class="rdr-progress"><div class="rdrB"></div></div>\n'
+            "</div>\n"
+            '<button type="button" id="fab" aria-label="منو">منو</button>\n'
+            '<div id="seek" dir="ltr">\n'
+            '  <div class="rail" id="rail">\n'
+            '    <span class="bub" id="sbub">صفحهٔ ۱</span>\n'
+            '    <div class="line"></div><div class="fill" id="sfill"></div>\n'
+            '    <button type="button" class="snav" id="sprev" title="صفحهٔ قبل">‹</button>\n'
+            '    <div class="th" id="sth"></div>\n'
+            '    <button type="button" class="snav" id="snext" title="صفحهٔ بعد">›</button>\n'
+            "  </div>\n"
+            '  <div class="rlab"><span>آخر</span><span>اول</span></div>\n'
+            "</div>\n"
+            + _neko_script() +
+            f"<script>\n{js}\n</script>\n"
+            "</body>\n</html>\n"
+        )
+        return page
+
+    g6 = _gradio_major() >= 6
+    try:
+        import gradio as _gr_css
+        _gmaj = int(str(getattr(_gr_css, "__version__", "4")).split(".")[0] or 4)
+    except Exception:
+        _gmaj = 4
+    _fpfx = ("/gradio_api/file=" if _gmaj >= 5 else "/file=") \
+        + urllib.parse.quote(str(FONT_DIR).replace(os.sep, "/"), safe="/")
+    WEB_CSS_RUNTIME = WEB_CSS.replace("__FONTPFX__", _fpfx)
+    blocks_kw = {} if g6 else {"theme": gr.themes.Soft(primary_hue="indigo",
+                                                       neutral_hue="slate"),
+                               "css": WEB_CSS_RUNTIME}
+    with gr.Blocks(title=APP_NAME, **blocks_kw) as demo:
+
+        gr.HTML(
+            """
+<div class="nav">
+  <div class="nav-left">
+    <div class="stamp">漫</div>
+    <div class="nav-brand">مانگا مترجم <span class="nav-sub">ترجمهٔ خودکار مانهوا</span></div>
+  </div>
+  <div class="nav-chips">
+    <span class="chip">CPU / GPU</span>
+    <span class="chip">Gemini · ChatGPT · Groq</span>
+    <span class="chip">LaMa-Manga</span>
+  </div>
+</div>
+"""
+        )
+
+        bore_banner = gr.HTML(_bore_banner_value(), elem_id="mt_bore_banner")
+
+        with gr.Group(elem_classes=["stepcard"]):
+            gr.HTML('<div class="steptitle"><span class="stepnum">۱</span> ورودی — فایل یا لینک مانهوا</div>')
+            inp_upload = gr.File(label=TX("app.upload", "آپلود فایل‌ها (چندتایی) — کلیک کن"),
+                                 file_count="multiple", type="filepath",
+                                 file_types=[".pdf", ".zip", ".cbz", ".webp", ".jpg", ".jpeg", ".png"],
+                                 elem_classes=["compact-upload"])
+            inp_path = gr.Textbox(label=TX("app.url", "یا URL تصویر/مانهوا (چند لینک = هر لینک در یک خط با اینتر)"),
+                                  placeholder=TX("app.url_ph", "https://mgread.io/manga/cute-war/chapter-20/ > https://mgread.io/manga/cute-war/chapter-24/\nیا هر لینک در یک خط:\nhttps://cdn.example.com/chapter/1/001.webp"),
+                                  elem_id="manga_inp_path")
+            if _web_host():
+                gr.HTML(
+                    '<details class="mt-browser" style="margin-top:8px;'
+                    'border:1px solid rgba(148,163,184,.28);border-radius:12px;'
+                    'background:rgba(127,127,152,.07);padding:8px 12px 10px">'
+                    '<summary style="cursor:pointer;font-weight:700;'
+                    'font-size:.95em;color:inherit">'
+                    '🧩 ' + TX("app.ext_title",
+                               "افزونهٔ کروم — برای سایت‌هایی که کپچا دارند") +
+                    '</summary>'
+                    '<div style="font-size:.86em;line-height:2;margin-top:8px;'
+                    'opacity:.92">'
+                    '<div><b>' + TX("app.ext_s0",
+                                   "نصب (یک بار برای همیشه):") + '</b></div>'
+                    '<div>' + TX("app.ext_s1",
+                                 "۱) فایل ZIP افزونه را دانلود کن و از حالت فشرده خارج کن (extract).") + '</div>'
+                    '<div>' + TX("app.ext_s2",
+                                 "۲) در نوار آدرس کروم بنویس: chrome://extensions و Enter بزن.") + '</div>'
+                    '<div>' + TX("app.ext_s3",
+                                 "۳) کلید «حالت توسعه‌دهنده» (Developer mode) را در بالای صفحه روشن کن.") + '</div>'
+                    '<div>' + TX("app.ext_s4",
+                                 "۴) روی «بارگذاری بدون بسته‌بندی» (Load unpacked) بزن و پوشهٔ manga-autoextract را انتخاب کن.") + '</div>'
+                    '<div style="margin-top:6px"><b>' + TX("app.ext_s5t",
+                                   "استخراج فصل:") + '</b></div>'
+                    '<div>' + TX("app.ext_s5",
+                                 "۵) به سایت مانهوا برو و دکمهٔ «شروع ضبط» پایین صفحه را بزن — صفحه تازه می‌شود و ضبط شروع می‌شود.") + '</div>'
+                    '<div>' + TX("app.ext_s6",
+                                 "۶) فصل را تا آخر اسکرول کن تا همهٔ عکس‌ها لود شوند — با عوض کردن فصل یا سایت، ضبط ادامه می‌یابد.") + '</div>'
+                    '<div>' + TX("app.ext_s7",
+                                 "۷) «استخراج» را بزن، عکس‌های دلخواه را تیک بزن و «کپی لینک‌ها» یا «دانلود ZIP» را انتخاب کن.") + '</div>'
+                    '<div>' + TX("app.ext_s8",
+                                 "۸) لینک‌ها را در فیلد ورودی بالا بچسبان و «شروع ترجمه» را بزن.") + '</div>'
+                    '<div style="margin:10px 0 2px;display:flex;gap:8px;'
+                    'flex-wrap:wrap;align-items:center">'
+                    '<a id="mt_ext_dl" '
+                    'href="https://github.com/mohamd1382t-debug/mm/'
+                    'releases/download/models/manga-autoextract.zip" '
+                    'rel="noopener" target="_blank" '
+                    'style="display:inline-block;background:linear-gradient('
+                    '135deg,#f59e0b,#ea580c);color:#fff;font-weight:800;'
+                    'font-size:.95em;padding:8px 16px;border-radius:10px;'
+                    'text-decoration:none;'
+                    'box-shadow:0 2px 8px rgba(234,88,12,.35)">'
+                    '⬇ ' + TX("app.ext_dl", "دانلود افزونهٔ کروم (ZIP)") + '</a>'
+                    '</div>'
+                    '<div style="opacity:.7;font-size:.88em">' +
+                    TX("app.ext_note",
+                       "کار با کروم، اج، بریو، اپرا و هر کرومیمی دیگر — روی "
+                       "اندروید هم با مرورگرهایی که افزونه پشتیبانی می‌کنند. "
+                       "ضبط تا وقتی مرورگر باز است ادامه دارد و هیچ داده‌ای "
+                       "جایی ارسال نمی‌شود.") + '</div>'
+                    '</div></details>')
+            else:
+                gr.HTML(
+                    '<details class="mt-browser" style="margin-top:8px;'
+                    'border:1px solid rgba(148,163,184,.28);border-radius:12px;'
+                    'background:rgba(127,127,152,.07);padding:8px 12px 10px">'
+                    '<summary style="cursor:pointer;font-weight:700;'
+                    'font-size:.95em;color:inherit">'
+                    '🌐 ' + TX("app.br_title",
+                               "باز کردن مرورگر — سایت‌هایی که کپچا دارند") +
+                    '</summary>'
+                    '<div style="font-size:.86em;line-height:2;margin-top:8px;'
+                    'opacity:.92">'
+                    '<div>' + TX("app.br_s1",
+                                 "۱) دکمهٔ نارنجیِ زیر را با ماوس بگیر و در نوارِ "
+                                 "نشانک‌های مرورگرت رها کن (موبایل: «کپی نشانک» و "
+                                 "دستی به نشانک‌ها اضافه کن).") + '</div>'
+                    '<div>' + TX("app.br_s2",
+                                 "۲) به سایتِ مانهوا برو، کپچا را خودت رد کن، فصلِ "
+                                 "دلخواه را باز کن و تا آخرِ صفحه اسکرول کن تا "
+                                 "همهٔ عکس‌ها لود بشن.") + '</div>'
+                    '<div>' + TX("app.br_s3",
+                                 "۳) روی نشانکِ «🖼 استخراج عکس» کلیک کن — لینکِ "
+                                 "همهٔ عکس‌های فصل خودکار در فیلدِ بالا می‌نشیند؛ "
+                                 "بعد فقط «شروع ترجمه» را بزن.") + '</div>'
+                    '<div style="margin:10px 0 2px;display:flex;gap:8px;'
+                    'flex-wrap:wrap;align-items:center">'
+                    '<a id="mt_bmk" href="#" draggable="true" rel="noopener" '
+                    'style="display:inline-block;background:linear-gradient(135deg,'
+                    '#f59e0b,#ea580c);color:#fff;font-weight:800;font-size:.95em;'
+                    'padding:8px 16px;border-radius:10px;text-decoration:none;'
+                    'cursor:grab;box-shadow:0 2px 8px rgba(234,88,12,.35)">'
+                    '🖼 ' + TX("app.br_bm", "استخراج عکس مانهوا") + '</a>'
+                    '<button id="mt_bmk_copy" type="button" '
+                    'style="background:transparent;border:1px solid rgba(148,163,'
+                    '184,.4);color:inherit;border-radius:10px;padding:7px 14px;'
+                    'font-size:.88em;cursor:pointer">📋 ' + TX("app.br_copy",
+                                                               "کپی نشانک") +
+                    '</button><span id="mt_bmk_done" style="color:#7fd18a;'
+                    'display:none;font-size:.85em">✔ ' + TX("app.br_done",
+                                                            "کپی شد") + '</span>'
+                    '</div>'
+                    '<div style="opacity:.7;font-size:.88em">' +
+                    TX("app.br_note",
+                       "نشانک فقط در مرورگرِ خودِ تو اجرا میشود — پسورد و "
+                       "کوکی هیچ‌وقت به این اپ نمی‌رسد. اپِ اندروید: دکمهٔ 🌐 "
+                       "داخلِ خودِ اپ مرورگرِ داخلی دارد.") + '</div>'
+                    '</div></details>')
+            _pc_local = not _web_host()
+            with gr.Row(visible=_pc_local, elem_id="mt_browser_row") as browser_row:
+                mt_ibtn = gr.Button(
+                    TX("app.br_open2", "🌐 مرورگر داخلی"),
+                    elem_id="mt_ibtn")
+
+        with gr.Group(elem_classes=["stepcard"]):
+            gr.HTML('<div class="steptitle"><span class="stepnum">۲</span> مترجم هوش مصنوعی</div>')
+            _init_models = list(load_custom_models())
+            _init_ch = _ai_choices(_init_models)
+            _init_prov = "auto" if "auto" in _init_ch else "gemini"
+            with gr.Row(elem_id="manga_provider_row"):
+                provider = gr.Dropdown(
+                    _init_ch, value=_init_prov,
+                    label=TX("app.ai_menu", "منوی انتخاب AI"), scale=6,
+                    elem_id="manga_provider")
+                cm_del_btn = gr.Button(
+                    TX("app.del_model", "✖"), variant="secondary", scale=0,
+                    elem_id="manga_cm_del_btn",
+                    visible=(_init_prov in _cm_names(_init_models)))
+                token_btn = gr.Button(
+                    TX("app.get_token", "↗"), variant="secondary",
+                    scale=0, elem_id="manga_token_btn")
+            cm_info_md = gr.Markdown("", visible=False,
+                                     elem_id="manga_cm_info")
+            _saved_gk = ""
+            try:
+                if not _web_host():
+                    _saved_gk = str(cfg.get("gemini_keys") or "").strip()
+            except Exception:
+                _saved_gk = ""
+            fields_bank = gr.State({
+                "_last": _init_prov,
+                "custom": {"base": str(cfg.get("api_base", "") or ""),
+                           "key": "", "model": ""},
+                "gemini": {"base": "", "key": _saved_gk, "model": ""},
+            })
+            api_base = gr.Textbox(label=TX("app.api_base", "دامنهٔ API سفارشی (فقط برای provider «custom»)"),
+                                  value=str(cfg.get("api_base", "") or ""),
+                                  placeholder=TX("app.api_base_ph", "https://opencode.ai/inference/openai/v1/chat/completions"),
+                                  elem_id="manga_api_base",
+                                  visible=False,
+                                  scale=3)
+            with gr.Row(visible=(_init_prov != "auto")) as api_row:
+                api_keys = gr.Textbox(label=TX("app.api_keys", "کلیدهای API شما (با کاما = چرخش خودکار)"),
+                                      value=_saved_gk,
+                                      type="password", scale=3,
+                                      elem_id="manga_api_keys")
+
+                model = gr.Textbox(
+                    value=(_gemini_default_models_str()
+                           if _init_prov == "gemini" else ""),
+                    label=TX("app.model_gemini", "مدل (ها)"),
+                    placeholder=TX("app.model_ph", "gemini-3.5-flash-lite,gemini-3.8-flash"),
+                    scale=2, elem_id="manga_model")
+                model_ref_btn = gr.Button(
+                    TX("app.refresh_models", "↻ مدل‌ها"), variant="secondary", scale=1,
+                    elem_id="manga_model_ref",
+                    visible=(_init_prov == "gemini"))
+            with gr.Row(visible=(_init_prov == "aistudio"),
+                        elem_id="manga_aistudio_row") as aistudio_row:
+                ai_ext_btn = gr.Button(
+                    TX("app.aistudio_ext", "⬇ دانلود افزونهٔ کوکی (کروم/اج)"),
+                    variant="secondary", scale=1, elem_id="manga_ai_ext_btn")
+                aistudio_cookie = gr.Textbox(
+                    label=TX("app.aistudio_cookie",
+                             "خروجی افزونه (base64 — همهٔ جیمیل‌ها)"),
+                    type="password", scale=2,
+                    placeholder=TX("app.aistudio_cookie_ph",
+                                   "در افزونه دکمهٔ «دریافت کوکی» را بزن، خروجی را اینجا بچسبان و «ثبت و ذخیرهٔ همهٔ جیمیل‌ها» را بزن"),
+                    elem_id="manga_aistudio_cookie")
+                ai_save_btn = gr.Button(
+                    TX("app.aistudio_save", "ثبت و ذخیرهٔ همهٔ جیمیل‌ها"),
+                    variant="primary", scale=1, elem_id="manga_ai_save_btn")
+            aistudio_accounts_html = gr.HTML("", elem_id="manga_ais_accounts",
+                                             visible=(_init_prov == "aistudio"))
+            aistudio_active = gr.Textbox(
+                value="", visible=True, elem_id="manga_ais_active",
+                elem_classes=["manga-hide-channel"], container=False)
+
+            _AIS_ACCOUNTS_JS = r"""
+window.__mangaAis = {
+  KEY: 'manga_aistudio_accounts',
+  ACTIVE: 'manga_aistudio_active_label',
+  cookieLS: 'manga_aistudio_cookie',
+
+  b64decode(s) {
+    try {
+      const bin = atob(String(s).trim());
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder().decode(bytes);
+    } catch (e) { return ""; }
+  },
+
+  parse(v) {
+    const out = [];
+    let s = String(v || "").trim();
+    if (!s) return out;
+    if (s.indexOf('base64:') === 0) s = s.slice(7).trim();
+    const texts = [s];
+    try {
+      const dec = this.b64decode(s);
+      const t = String(dec || '').trim();
+      if (t.charAt(0) === '{' || t.charAt(0) === '[') texts.push(t);
+    } catch (e) {}
+    for (const t of texts) {
+      let obj = null;
+      try { obj = JSON.parse(t); } catch (e) { continue; }
+      if (obj && typeof obj === 'object' && !Array.isArray(obj) && obj.cookie) {
+        out.push({ label: String(obj.label || ''),
+                   authuser: (parseInt(obj.authuser, 10) || 0),
+                   cookie: String(obj.cookie || '') });
+        return out;
+      }
+      const rows = (obj && typeof obj === 'object' && Array.isArray(obj.accounts))
+        ? obj.accounts : null;
+      if (!rows) continue;
+      for (const it of rows) {
+        if (!it || typeof it !== 'object') continue;
+        const name = String(it.email || it.label || '').trim();
+        const au = (parseInt(it.authuser, 10) || 0);
+        let ck = '';
+        if (Array.isArray(it.cookies) && it.cookies.length) {
+          const parts = [];
+          for (const c of it.cookies) {
+            if (c && c.name && c.value !== undefined && c.value !== null)
+              parts.push(c.name + '=' + c.value);
+          }
+          ck = parts.join('; ');
+        } else if (typeof it.cookies === 'string' && it.cookies.indexOf('=') >= 0) {
+          ck = it.cookies.trim();
+        }
+        if (!ck) continue;
+        out.push({ label: name || ('حساب ' + (au + 1)), authuser: au, cookie: ck });
+      }
+      if (out.length) return out;
+    }
+    if (s.indexOf('=') >= 0 && (s.indexOf(';') >= 0 || s.indexOf('\t') >= 0)) {
+      out.push({ label: '', authuser: 0, cookie: s });
+    }
+    return out;
+  },
+
+  load() {
+    try { return JSON.parse(localStorage.getItem(this.KEY) || '[]') || []; }
+    catch (e) { return []; }
+  },
+
+  saveAll(list) {
+    try { localStorage.setItem(this.KEY, JSON.stringify(list || [])); } catch (e) {}
+  },
+
+  activeLabel() {
+    const list = this.load();
+    if (!list.length) return '';
+    let lab = (localStorage.getItem(this.ACTIVE) || '').trim();
+    if (!lab || !list.some(a => a.label === lab)) lab = list[0].label;
+    return lab;
+  },
+
+  byBox(id) {
+    const el = document.getElementById(id);
+    if (!el) return null;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return el;
+    return el.querySelector('textarea, input');
+  },
+
+  injectActive() {
+    try {
+      const box = this.byBox('manga_ais_active');
+      if (!box) return;
+      const list = this.load();
+      let payload = '';
+      if (list.length) {
+        const lab = this.activeLabel();
+        const acc = list.find(a => a.label === lab) || list[0];
+        payload = JSON.stringify({ authuser: acc.authuser, cookie: acc.cookie, label: acc.label });
+      } else {
+        const raw = (localStorage.getItem(this.cookieLS) || '').trim();
+        const accs = this.parse(raw);
+        if (accs.length) {
+          const a = accs[0];
+          payload = JSON.stringify({ authuser: a.authuser, cookie: a.cookie, label: a.label });
+        } else if (raw.indexOf('=') >= 0) {
+          payload = JSON.stringify({ authuser: 0, cookie: raw, label: '' });
+        }
+      }
+      if (!payload) return;
+      if (String(box.value || '') === payload) return;
+      const proto = (box.tagName === 'TEXTAREA')
+        ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(box, payload); else box.value = payload;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch (e) {}
+  },
+
+  esc(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  },
+
+  render() {
+    try {
+      const host = document.getElementById('manga_ais_accounts');
+      if (!host) return;
+      const list = this.load();
+      if (!list.length) { host.innerHTML = ''; return; }
+      const active = this.activeLabel();
+      let html = '<div class="ais-head">جیمیل‌های ذخیره‌شده (' + list.length
+        + ') — فقط در مرورگرِ شما؛ روی هر کدام بزن تا فعال شود:</div>';
+      list.forEach((a, i) => {
+        const act = a.label === active;
+        html += '<div class="ais-row' + (act ? ' act' : '') + '" data-i="' + i + '">'
+          + '<span class="ais-name">' + this.esc(a.label || ('حساب ' + (a.authuser + 1))) + '</span>'
+          + '<span class="ais-auth">authuser ' + a.authuser + (act ? ' · فعال' : '') + '</span>'
+          + '<span class="ais-del" data-del="' + i + '" title="حذف">✕</span>'
+          + '</div>';
+      });
+      host.innerHTML = html;
+    } catch (e) {}
+  },
+
+  onPaste(v) {
+    try {
+      const s = String(v || '').trim();
+      if (s) localStorage.setItem(this.cookieLS, s);
+      else localStorage.removeItem(this.cookieLS);
+      if (!this.load().length) this.injectActive();
+    } catch (e) {}
+  },
+
+  saveFromBox(v) {
+    try {
+      const accs = this.parse(v);
+      if (!accs.length) {
+        alert('چیزی برای ثبت پیدا نشد — اول خروجی base64 افزونه (دکمهٔ «دریافت کوکی») را در کادر بچسبان.');
+        return;
+      }
+      const list = this.load();
+      for (const a of accs) {
+        if (!a.label) a.label = 'حساب ' + (a.authuser + 1);
+        const idx = list.findIndex(x => x.label === a.label);
+        if (idx >= 0) list[idx] = a; else list.push(a);
+      }
+      this.saveAll(list);
+      localStorage.setItem(this.ACTIVE, accs[0].label);
+      this.render();
+      this.injectActive();
+    } catch (e) {}
+  },
+
+  removeAt(i) {
+    try {
+      const list = this.load();
+      if (i < 0 || i >= list.length) return;
+      const gone = list[i].label;
+      list.splice(i, 1);
+      this.saveAll(list);
+      if ((localStorage.getItem(this.ACTIVE) || '') === gone) {
+        localStorage.setItem(this.ACTIVE, list.length ? list[0].label : '');
+      }
+      this.render();
+      this.injectActive();
+    } catch (e) {}
+  },
+
+  selectAt(i) {
+    try {
+      const list = this.load();
+      if (i < 0 || i >= list.length) return;
+      localStorage.setItem(this.ACTIVE, list[i].label);
+      this.render();
+      this.injectActive();
+    } catch (e) {}
+  }
+};
+
+(function () {
+  const wire = () => {
+    try {
+      const host = document.getElementById('manga_ais_accounts');
+      if (!host) return false;
+      if (!host.dataset.wired) {
+        host.dataset.wired = '1';
+        host.addEventListener('click', (ev) => {
+          try {
+            const del = ev.target.closest ? ev.target.closest('.ais-del') : null;
+            if (del) {
+              window.__mangaAis.removeAt(parseInt(del.getAttribute('data-del'), 10));
+              return;
+            }
+            const row = ev.target.closest ? ev.target.closest('.ais-row') : null;
+            if (row) window.__mangaAis.selectAt(parseInt(row.getAttribute('data-i'), 10));
+          } catch (e) {}
+        });
+      }
+      return true;
+    } catch (e) { return false; }
+  };
+  const tick = () => {
+    try {
+      window.__mangaAis.render();
+      window.__mangaAis.injectActive();
+    } catch (e) {}
+  };
+  const loop = () => { if (wire()) tick(); };
+  [100, 400, 1000, 2000, 3500, 6000, 10000, 15000].forEach(t => setTimeout(loop, t));
+  setInterval(loop, 4000);
+})();
+"""
+            _AIS_SAVE_JS = r"""
+(v) => {
+  try {
+    if (window.__mangaAis) window.__mangaAis.saveFromBox(v);
+  } catch (e) {}
+}
+"""
+
+            add_model_btn = gr.Button(
+                TX("app.add_model", "+ افزودن به لیست مدل‌ها"), variant="secondary", scale=1,
+                elem_id="manga_cm_add", visible=False)
+            cm_edit_btn = gr.Button(
+                TX("app.edit_model", "✎ ویرایش این مدل"), variant="secondary", scale=1,
+                elem_id="manga_cm_edit", visible=False)
+            cm_save_btn = gr.Button(
+                TX("app.save_edit", "💾 ذخیرهٔ ویرایش"), variant="primary", scale=1,
+                elem_id="manga_cm_save", visible=False)
+            cm_hint_md = gr.Markdown("", visible=False,
+                        elem_id="manga_cm_hint")
+            test_key_btn = gr.Button(
+                TX("app.test_keys", "تست کلیدها / لینک"),
+                scale=1, elem_id="manga_test_key")
+            test_key_out = gr.Textbox(
+                label="", value="", interactive=False, show_label=False,
+                elem_id="manga_test_key_out", visible=False,
+                placeholder=TX("app.test_key_ph", "وضعیت هر کلید — سالم ✔ / خراب ✘ (بعد از ۶۰ ثانیه خودکار پاک می‌شود)"))
+            custom_models_state = gr.State(_init_models)
+            cm_json_box = gr.Textbox(
+                value=json.dumps(custom_models_state.value, ensure_ascii=False),
+                visible=True, elem_id="manga_cm_json", container=False,
+                elem_classes=["manga-hide-channel"])
+            cm_restore_box = gr.Textbox(
+                value="", visible=True, elem_id="manga_cm_restore",
+                elem_classes=["manga-hide-channel"], container=False)
+            cm_prov_want = gr.Textbox(
+                value="", visible=True, elem_id="manga_cm_prov_want",
+                elem_classes=["manga-hide-channel"], container=False)
+            cm_add_box = gr.Textbox(
+                value="", visible=True, elem_id="manga_cm_add_box",
+                elem_classes=["manga-hide-channel"], container=False)
+            cm_remote_flag = gr.Textbox(
+                value="", visible=True, elem_id="manga_remote_flag",
+                elem_classes=["manga-hide-channel"], container=False)
+            ocr_lang = gr.CheckboxGroup(
+                choices=[
+                    ("ژاپنی", "ja"),
+                    ("انگلیسی", "en"),
+                    ("کره‌ای", "ko"),
+                    ("چینی", "zh"),
+                ],
+                value=_ocr_lang_ui_value(cfg.get("ocr_lang", "en")),
+                label=TX("app.ocr_lang", "زبانهای متن مانگا (OCR) — تیک بزن"),
+                elem_id="manga_ocr_lang", scale=1)
+
+        with gr.Group(elem_classes=["stepcard"]):
+            gr.HTML('<div class="steptitle"><span class="stepnum">۳</span> خروجی</div>')
+            with gr.Row():
+                _of0 = str(cfg.get("out_fmt", "PDF") or "PDF")
+                if _of0 not in ("PDF", "ZIP", "HTML", "PSD"):
+                    _of0 = "PDF"
+                out_fmt = gr.Radio(["PDF", "ZIP", "HTML", "PSD"],
+                                   value=_of0, label=TX("app.out_fmt", "قالب"),
+                                   elem_id="manga_out_fmt")
+                quality = gr.Slider(60, 100, value=int(cfg.get("quality", 92)),
+                                    step=1, label=TX("app.quality", "کیفیت تصویر"),
+                                    elem_id="manga_quality")
+
+        with gr.Accordion("⚙️ تنظیمات پیشرفته", open=False,
+                          elem_id="manga_accordion_advanced"):
+            with gr.Row():
+                workers = _safe(gr.Slider, 1, 8, value=int(cfg.get("workers", 2)),
+                                step=1, label=TX("app.ocr_workers", "ورکر OCR (فقط حالت تک‌عکس)"),
+                                elem_id="manga_sl_workers")
+                bubbles = _safe(gr.Slider, 1, 12, value=int(cfg.get("bubbles", 6)),
+                                step=1, label=TX("app.bubbles", "حباب در هر درخواست ترجمه"),
+                                elem_id="manga_sl_bubbles")
+                batchw = _safe(gr.Slider, 1, 8, value=int(cfg.get("batch_workers", 3)),
+                               step=1, label=TX("app.batch", "بستهٔ ترجمهٔ موازی (کلید جدا برای هر بسته)"),
+                               elem_id="manga_sl_batchw")
+            with gr.Row():
+                timeout = _safe(gr.Slider, 10, 120, value=int(cfg.get("timeout", 40)),
+                                step=5, label=TX("app.timeout", "تایم‌اوت هر درخواست (ثانیه)"),
+                                elem_id="manga_sl_timeout")
+                maxre = _safe(gr.Slider, 1, 15, value=int(cfg.get("max_retries", 8)),
+                              step=1, label=TX("app.max_retry", "حداکثر تلاش ترجمه"),
+                              elem_id="manga_sl_maxre")
+                reqdelay = _safe(gr.Slider, 0, 5, value=float(cfg.get("request_delay", 0)),
+                                 step=0.5, label=TX("app.delay", "تأخیر بین درخواست‌ها (ثانیه)"),
+                                 elem_id="manga_sl_delay")
+            with gr.Row():
+                temp = _safe(gr.Slider, 0.0, 1.5,
+                             value=float(cfg.get("temperature", 0.7)),
+                             step=0.05, label=TX("app.temperature", "Temperature (خلاقیت)"),
+                             elem_id="manga_sl_temp")
+                top_p = _safe(gr.Slider, 0.1, 1.0,
+                              value=float(cfg.get("top_p", 0.9)),
+                              step=0.05, label=TX("app.top_p", "Top P"),
+                              elem_id="manga_sl_topp")
+                readord = gr.Radio(["rtl", "ltr"], value=str(cfg.get("reading_order", "rtl")),
+                                   label=TX("app.order", "ترتیب خواندن حباب‌ها"),
+                                   elem_id="manga_readord")
+            with gr.Row():
+                _cm0 = str(cfg.get("clean_method") or "lama-manga").strip()
+                if _cm0 not in ("lama-manga", "lama-big", "opencv"):
+                    _cm0 = "lama-manga"
+                clean_method = gr.Radio(
+                    choices=[["lama.onnx", "lama-manga"],
+                             ["big-lama", "lama-big"],
+                             ["opencv", "opencv"]],
+                    value=_cm0,
+                    label=TX("app.cleanup", "روش پاکسازی"),
+                    elem_id="manga_clean_method")
+            with gr.Row(elem_id="manga_mode_grid"):
+                two_pass = gr.Checkbox(
+                    label=TX("app.two_pass", "OCR دومرحله‌ای"), value=True,
+                    elem_id="manga_cb_twopass")
+                deep_thinking = gr.Checkbox(
+                    label=TX("app.thinking", "حالت تفکر عمیق"),
+                    value=bool(cfg.get("deep_thinking", True)),
+                    elem_id="manga_cb_thinking")
+                safety_settings = gr.Checkbox(
+                    label=TX("app.safety", "تنظیمات ایمنی"),
+                    value=bool(cfg.get("safety_settings", False)),
+                    elem_id="manga_cb_safety")
+                fake_test = gr.Checkbox(
+                    label=TX("app.fake_test", "حالت تست"),
+                    value=bool(cfg.get("fake_test", False)),
+                    elem_id="manga_cb_faketest")
+                clean_only = gr.Checkbox(
+                    label=TX("app.cleanup_mode", "حالت پاکسازی"),
+                    value=bool(cfg.get("clean_only", False)),
+                    elem_id="manga_cb_cleanup")
+                web_debug = gr.Checkbox(
+                    label=TX("app.web_debug", "حالت دیباگ"),
+                    value=bool(cfg.get("web_debug", False)),
+                    elem_id="manga_cb_debug")
+            with gr.Row():
+                _dv0 = str(cfg.get("device") or "auto").strip().lower()
+                if _dv0 not in ("auto", "cpu", "gpu"):
+                    _dv0 = "auto"
+                _gpu_nm = _server_gpu_label()
+                _gpu_lbl = (f"gpu (سه‌تایی GPU — CUDA: {_gpu_nm})"
+                            if _gpu_nm else "gpu (سه‌تایی GPU)")
+                device = gr.Dropdown(
+                    choices=[("auto (خودکار)", "auto"),
+                             ("cpu (سه‌تایی CPU)", "cpu"),
+                             (_gpu_lbl, "gpu")],
+                    value=_dv0,
+                    visible=_server_has_gpu(),
+                    scale=2,
+                    elem_id="manga_device",
+                    label=TX("app.device", "دستگاه پردازش (استخراج + پاکسازی)"))
+            with gr.Row():
+                _mt0 = str(cfg.get("max_tokens_mode", "auto") or "auto").strip().lower()
+                if _mt0 not in ("auto", "8192", "16384", "32768",
+                                "65536", "custom"):
+                    _mt0 = "auto"
+                max_tokens = gr.Dropdown(
+                    choices=[("خودکار (پیش‌فرض)", "auto"),
+                             ("۸۱۹۲", "8192"), ("۱۶۳۸۴", "16384"),
+                             ("۳۲۷۶۸", "32768"), ("۶۵۵۳۶", "65536"),
+                             ("دلخواه", "custom")],
+                    value=_mt0,
+                    label=TX("app.max_tokens", "حداکثر توکن خروجی (Max Tokens)"),
+                    scale=2,
+                    elem_id="manga_max_tokens")
+                _mtc0 = int(cfg.get("max_tokens_custom", 4096) or 4096)
+                max_tokens_custom = gr.Number(
+                    value=_mtc0,
+                    label=TX("app.max_tokens_custom", "مقدار دلخواه (حداقل ۱۰۲۴)"),
+                    precision=0, minimum=1024, scale=1,
+                    visible=(_mt0 == "custom"),
+                    elem_id="manga_max_tokens_custom")
+                try:
+                    max_tokens.change(
+                        lambda v: gr.update(visible=(str(v) == "custom")),
+                        inputs=[max_tokens], outputs=[max_tokens_custom])
+                except Exception:
+                    pass
+            glossary_text = gr.Textbox(
+                label=TX("app.glossary", "واژه‌نامهٔ اسامی و اصطلاحات (هر خط: English=فارسی)"),
+                placeholder=TX("app.glossary_ph",
+                               "Raphdonia=رافدونیا\nBarbarian=بربرین\nGuild Master=استاد گیلد"),
+                lines=3, max_lines=10, interactive=True,
+                info=TX("app.glossary_info",
+                        "معادل‌های قفل‌شده — همیشه با همین شکل ترجمه می‌شوند؛ "
+                        "اسم‌های جدیدی که AI پیدا کند خودکار یادش می‌ماند (glossary.json) "
+                        "و دفعهٔ بعد خودش خوانده می‌شود"),
+                value=str(cfg.get("glossary_text", "") or ""),
+                elem_id="manga_glossary_text")
+            story_brief = gr.Checkbox(
+                label=TX("app.brief", "بریف داستان (AI اول کل فصل را می‌خواند)"),
+                info=TX("app.brief_info",
+                        "قبل از ترجمه یک درخواست اضافه: خلاصهٔ داستان و لحن "
+                        "شخصیت‌ها ساخته می‌شود تا لحن‌ها ثابت بمانند — "
+                        "پیش‌فرض خاموش"),
+                value=bool(cfg.get("story_brief", False)),
+                elem_id="manga_cb_brief")
+            prompt_mode = gr.Dropdown(
+                choices=["professional", "lite"],
+                value=PROMPT_MODE_DEFAULT,
+                label=TX("app.prompt_style", "سبک پرامپت مترجم"), scale=1,
+                elem_id="manga_prompt_mode")
+            _pp_body0 = resolve_prompt_preview(
+                PROMPT_MODE_DEFAULT, cfg.get("provider"), cfg.get("model"),
+                str(cfg.get("instruction_text") or ""))
+            prompt_preview_body = gr.Textbox(
+                label=TX("app.prompt", "پرامپت مترجم (همین به مدل فرستاده می‌شود — قابل ویرایش)"),
+                lines=10, max_lines=25, interactive=True,
+                placeholder=TX("app.prompt_ph", "خالی = پرامپتِ خودکارِ بر اساسِ سبک و مدل…"),
+                value=_pp_body0,
+                elem_id="manga_prompt_body")
+
+        with gr.Accordion("💾 بکاپ و بازیابی — مدلها + تنظیمات", open=False,
+                          elem_classes=["stepcard"],
+                          elem_id="manga_accordion_backup"):
+            with gr.Row():
+                backup_btn = gr.Button(TX("app.backup_btn", "⬇️ گرفتن بکاپ (دانلود JSON)"),
+                                       variant="primary", scale=1,
+                                       elem_id="manga_backup_btn")
+                import_file = gr.UploadButton(
+                    "⬆️ Import — بازیابی از بکاپ",
+                    file_count="single", type="filepath",
+                    file_types=[".json"], variant="secondary", scale=1,
+                    elem_id="manga_import_file")
+            backup_out = gr.File(label=str(TX("app.backup_file", "فایلِ پشتیبان — اگر دانلودِ خودکار شروع نشد، از همین‌جا دانلودش کنید")),
+                                 visible=False, elem_id="manga_backup_out")
+            backup_json = gr.Textbox(value="", visible=False, container=False,
+                                     elem_id="manga_backup_json")
+            backup_status = gr.Textbox(
+                label="", show_label=False, interactive=False, visible=False,
+                elem_id="manga_backup_status")
+
+        JOB_TTL = 12 * 3600
+        live_jobs = {}
+
+        def _get_job(sid: str) -> dict:
+            if sid not in live_jobs:
+                live_jobs[sid] = {
+                    "proc": None,
+                    "log": "— لاگ بعد از شروع ترجمه اینجا می‌آید —",
+                    "lock": threading.Lock(),
+                    "ts": time.time(),
+                    "download_path": None,
+                    "html_state": "",
+                    "reader_path": None,
+                    "result_visible": False,
+                    "running": False,
+                    "returncode": None,
+                    "buf": [],
+                    "t0": None,
+                    "live_dir": None,
+                    "live_files": [],
+                    "live_slicer": None,
+                }
+            return live_jobs[sid]
+
+        def _job_running(job: dict) -> bool:
+            p = job.get("proc")
+            if p is not None:
+                try:
+                    if p.poll() is None:
+                        return True
+                except Exception:
+                    pass
+            return bool(job.get("running"))
+
+        def _kill_job(sid: str) -> None:
+            job = _get_job(sid)
+            with job["lock"]:
+                p = job.get("proc")
+                job["running"] = False
+                if p is not None:
+                    try:
+                        if p.poll() is None:
+                            try:
+                                os.killpg(p.pid, signal.SIGTERM)
+                            except Exception:
+                                try:
+                                    p.terminate()
+                                except Exception:
+                                    pass
+                            try:
+                                p.wait(timeout=2.5)
+                            except Exception:
+                                try:
+                                    os.killpg(p.pid, signal.SIGKILL)
+                                except Exception:
+                                    try:
+                                        p.kill()
+                                    except Exception:
+                                        pass
+                                try:
+                                    p.wait(timeout=1)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                job["proc"] = None
+                job["ts"] = time.time()
+                job["log"] = (job.get("log") or "") + "\n⏹ ترجمه متوقف شد توسط کاربر."
+                _append_job_logfile(sid, "⏹ ترجمه متوقف شد توسط کاربر.")
+            try:
+                _persist_job_meta(sid)
+            except Exception:
+                pass
+
+        def _new_sid() -> str:
+            import uuid
+            return uuid.uuid4().hex
+
+        SESS_DIR = os.path.join(WORK_DIR, "sessions")
+        os.makedirs(SESS_DIR, exist_ok=True)
+
+        def _persist_job_meta(sid: str) -> None:
+            if not sid:
+                return
+            job = _get_job(sid)
+            try:
+                with job["lock"]:
+                    meta = {
+                        "sid": sid,
+                        "running": _job_running(job),
+                        "log": (job.get("log") or "")[-8000:],
+                        "ts": job.get("ts") or time.time(),
+                        "download_path": job.get("download_path"),
+                        "download_debug": job.get("download_debug"),
+                        "result_visible": bool(job.get("result_visible")),
+                        "returncode": job.get("returncode"),
+                        "out_v": job.get("out_v"),
+                        "src": str(job.get("src") or "")[:500],
+                        "reader_path": job.get("reader_path"),
+                        "reader_debug_path": job.get("reader_debug_path"),
+                        "live_dir": job.get("live_dir"),
+                        "html_debug": (job.get("html_debug") or "")[:500] and True,
+                        "has_debug": bool(job.get("download_debug") or job.get("reader_debug_path")),
+                        "want_debug": bool(job.get("want_debug")),
+                    }
+                path = os.path.join(SESS_DIR, f"{sid}.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, ensure_ascii=False)
+            except Exception:
+                pass
+
+        def _load_job_meta(sid: str) -> dict:
+            path = os.path.join(SESS_DIR, f"{sid}.json")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return {}
+
+        def _append_job_logfile(sid: str, text: str) -> None:
+            if not sid or not text:
+                return
+            try:
+                os.makedirs(SESS_DIR, exist_ok=True)
+                with open(os.path.join(SESS_DIR, f"{sid}.log"), "a",
+                          encoding="utf-8") as f:
+                    f.write(text if text.endswith("\n") else text + "\n")
+            except Exception:
+                pass
+
+        def _src_signature(src) -> str:
+            import hashlib
+            parts = []
+            for p in str(src or "").split(","):
+                p = p.strip()
+                if not p:
+                    continue
+                if os.path.isfile(p):
+                    try:
+                        st = os.stat(p)
+                        h = hashlib.md5()
+                        h.update(
+                            f"{os.path.basename(p)}:{st.st_size}".encode())
+                        with open(p, "rb") as f:
+                            h.update(f.read(65536))
+                            if st.st_size > 131072:
+                                f.seek(max(0, st.st_size - 65536))
+                                h.update(f.read(65536))
+                        parts.append(h.hexdigest()[:16])
+                    except Exception:
+                        parts.append("f?")
+                else:
+                    parts.append("u:" + p)
+            return "|".join(parts)
+
+        def _find_active_sid(preferred: str = "") -> str:
+            
+            pref = (preferred or "").strip()
+            if not pref:
+                return ""
+            job = live_jobs.get(pref)
+            if job is not None:
+                return pref
+            meta = _load_job_meta(pref)
+            if meta:
+                j = _get_job(pref)
+                with j["lock"]:
+                    if meta.get("log"):
+                        j["log"] = meta.get("log")
+                    if meta.get("download_path"):
+                        j["download_path"] = meta.get("download_path")
+                    if meta.get("result_visible"):
+                        j["result_visible"] = True
+                    if meta.get("html_state"):
+                        j["html_state"] = meta.get("html_state")
+                    if meta.get("reader_path"):
+                        j["reader_path"] = meta.get("reader_path")
+                    if meta.get("reader_debug_path"):
+                        j["reader_debug_path"] = meta.get("reader_debug_path")
+                    if meta.get("live_dir"):
+                        j["live_dir"] = meta.get("live_dir")
+                    if meta.get("download_debug"):
+                        j["download_debug"] = meta.get("download_debug")
+                    if meta.get("want_debug"):
+                        j["want_debug"] = meta.get("want_debug")
+                    j["ts"] = meta.get("ts") or time.time()
+                    j["out_v"] = meta.get("out_v")
+                    j["src"] = meta.get("src")
+                    if not _job_running(j):
+                        j["running"] = False
+                return pref
+            return pref
+
+        def _finalize_job_success(sid: str) -> None:
+            job = _get_job(sid)
+            with job["lock"]:
+                if job.get("result_visible"):
+                    return
+                out_v = job.get("out_v") or ""
+                src = job.get("src") or ""
+                t0 = job.get("t0") or time.time()
+                buf = list(job.get("buf") or [])
+            if not out_v:
+                return
+            el = int(time.time() - t0)
+            dur_s = f"{el // 60}:{el % 60:02d}"
+            target = out_v
+            try:
+                if os.path.isdir(out_v):
+                    target = shutil.make_archive(out_v, "zip", out_v)
+            except Exception:
+                target = out_v
+            try:
+                append_history({
+                    "time": datetime.now().strftime("%m-%d %H:%M"),
+                    "input": src, "status": "✅", "duration": dur_s
+                })
+            except Exception:
+                pass
+            def _collect_imgs(root_paths, exclude_debug=False):
+                found = []
+                seen = set()
+                for root in root_paths:
+                    if not root:
+                        continue
+                    if exclude_debug and "debug" in os.path.basename(str(root)).lower():
+                        continue
+                    if os.path.isfile(root) and root.lower().endswith(
+                        (".webp", ".png", ".jpg", ".jpeg")
+                    ):
+                        if exclude_debug and "debug" in os.path.basename(root).lower():
+                            continue
+                        if root not in seen:
+                            seen.add(root)
+                            found.append(root)
+                        continue
+                    if not os.path.isdir(root):
+                        continue
+                    try:
+                        names = sorted(os.listdir(root), key=natural_key)
+                    except Exception:
+                        continue
+                    for f in names:
+                        if f.lower().endswith((".webp", ".png", ".jpg", ".jpeg")):
+                            if exclude_debug and ("debug" in f.lower() or "debug" in root.lower()):
+                                continue
+                            if "_base." in f.lower():
+                                continue
+                            p = os.path.join(root, f)
+                            if p not in seen:
+                                seen.add(p)
+                                found.append(p)
+                return found
+
+            def _pdf_to_reader_imgs(pdf_path, dest_dir, limit=80):
+                
+                try:
+                    import fitz
+                except ImportError:
+                    try:
+                        subprocess.check_call(
+                            [sys.executable, "-m", "pip", "install", "-q", "pymupdf"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        import fitz
+                    except Exception:
+                        return []
+                os.makedirs(dest_dir, exist_ok=True)
+                out = []
+                try:
+                    doc = fitz.open(pdf_path)
+                    zoom = 120 / 72.0
+                    mat = fitz.Matrix(zoom, zoom)
+                    for i, page in enumerate(doc):
+                        if i >= limit:
+                            break
+                        pix = page.get_pixmap(matrix=mat)
+                        fp = os.path.join(dest_dir, f"view_{i+1:03d}.jpg")
+                        pix.save(fp)
+                        out.append(fp)
+                    doc.close()
+                except Exception as e:
+                    print(f"[!] استخراج PDF برای نمایشگر: {e}")
+                return out
+
+            parent = os.path.dirname(str(out_v)) or "."
+            search_dirs = [
+                out_v if os.path.isdir(out_v) else None,
+            ]
+            _last_out_dir = ""
+            try:
+                _cache_root_v = _cache_dir_for(out_v)
+                with open(os.path.join(_cache_root_v, "last_out.json"),
+                          encoding="utf-8") as _fh:
+                    _lo_j = json.load(_fh) or {}
+                _lo_d = os.path.join(_cache_root_v,
+                                     str(_lo_j.get("dir") or ""))
+                if (_lo_j.get("dir") and os.path.isdir(_lo_d)
+                        and any(_fn.lower().endswith(
+                            (".webp", ".png", ".jpg", ".jpeg"))
+                            for _fn in os.listdir(_lo_d))):
+                    _last_out_dir = _lo_d
+            except Exception:
+                _last_out_dir = ""
+            if _last_out_dir and os.path.isdir(_last_out_dir):
+                search_dirs.append(_last_out_dir)
+            else:
+                _cache_root_fb = _cache_dir_for(out_v)
+                _newest_out = ""
+                _newest_mt = -1.0
+                try:
+                    if os.path.isdir(_cache_root_fb):
+                        for _name_fb in os.listdir(_cache_root_fb):
+                            if _name_fb != "out" and not _name_fb.startswith("out_"):
+                                continue
+                            _p_fb = os.path.join(_cache_root_fb, _name_fb)
+                            if not os.path.isdir(_p_fb):
+                                continue
+                            try:
+                                if not any(_fn.lower().endswith(
+                                        (".webp", ".png", ".jpg", ".jpeg"))
+                                        for _fn in os.listdir(_p_fb)):
+                                    continue
+                            except Exception:
+                                continue
+                            _mt_fb = os.path.getmtime(_p_fb)
+                            if _mt_fb > _newest_mt:
+                                _newest_mt = _mt_fb
+                                _newest_out = _p_fb
+                except Exception:
+                    _newest_out = ""
+                if _newest_out:
+                    search_dirs.append(_newest_out)
+            cache_debug = os.path.join(_cache_dir_for(out_v), "debug_safe_v3")
+            if not os.path.isdir(cache_debug):
+                cache_debug = os.path.join(_cache_dir_for(out_v), "debug")
+
+            imgs = _collect_imgs(search_dirs, exclude_debug=True)
+            if not imgs and str(target).lower().endswith((".webp", ".png", ".jpg", ".jpeg")):
+                imgs = [target]
+
+            pdf_for_view = None
+            if not imgs:
+                for cand in (out_v, target):
+                    if cand and str(cand).lower().endswith(".pdf") and os.path.isfile(cand):
+                        pdf_for_view = cand
+                        break
+            debug_pdf = os.path.splitext(str(out_v))[0] + "_debug.pdf"
+            debug_imgs = []
+            if os.path.isfile(debug_pdf):
+                dbg_dir = os.path.join(parent, "_debug_view")
+                debug_imgs = _pdf_to_reader_imgs(debug_pdf, dbg_dir)
+            if pdf_for_view and not imgs:
+                view_dir = os.path.join(parent, "_pdf_view")
+                imgs = _pdf_to_reader_imgs(pdf_for_view, view_dir)
+
+            if not debug_imgs:
+                debug_imgs = _collect_imgs([cache_debug])
+
+            try:
+                reader_html = build_reader_html(imgs, standalone=True)
+            except Exception:
+                reader_html = ""
+            try:
+                debug_reader_html = build_reader_html(debug_imgs, standalone=True) if debug_imgs else ""
+            except Exception:
+                debug_reader_html = ""
+
+            reader_path = None
+            debug_reader_path = None
+            try:
+                base_dir = out_v if os.path.isdir(out_v) else os.path.dirname(str(out_v))
+                if not base_dir or not os.path.isdir(base_dir):
+                    base_dir = os.path.join(OUT_DIR, sid[:12])
+                    os.makedirs(base_dir, exist_ok=True)
+                reader_path = os.path.join(base_dir, "reader.html")
+                with open(reader_path, "w", encoding="utf-8") as rf:
+                    rf.write(reader_html or "")
+                if debug_reader_html:
+                    debug_reader_path = os.path.join(base_dir, "reader_debug.html")
+                    with open(debug_reader_path, "w", encoding="utf-8") as rf:
+                        rf.write(debug_reader_html)
+            except Exception as e:
+                print(f"[!] ذخیره reader.html ناموفق: {e}")
+                reader_path = None
+
+            download_debug = debug_pdf if os.path.isfile(debug_pdf) else None
+            if not download_debug and debug_imgs:
+                try:
+                    import zipfile
+                    zpath = os.path.join(parent, os.path.splitext(os.path.basename(str(out_v)))[0] + "_debug_imgs.zip")
+                    with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        for p in debug_imgs:
+                            zf.write(p, arcname=os.path.basename(p))
+                    download_debug = zpath
+                except Exception:
+                    download_debug = None
+
+            extra = ""
+            if not imgs:
+                extra = "\n⚠ تصاویر برای نمایشگر پیدا نشد — فقط دانلود فعال است."
+            if debug_imgs or download_debug:
+                extra += f"\n🔍 دیباگ: {len(debug_imgs)} صفحه آماده نمایش/دانلود"
+            _done_line = (f"✅ تمام شد ({dur_s}) — دکمه‌های نمایش و دانلود پایین فعال شدند"
+                          + extra)
+            final_log = "\n".join(buf[-120:]) + _done_line
+            _append_job_logfile(sid, _done_line)
+            with job["lock"]:
+                job["log"] = final_log
+                job["download_path"] = target
+                job["download_debug"] = download_debug
+                job["html_state"] = reader_html
+                job["html_debug"] = debug_reader_html
+                job["reader_path"] = reader_path
+                job["reader_debug_path"] = debug_reader_path
+                job["result_visible"] = True
+                job["ts"] = time.time()
+            _persist_job_meta(sid)
+
+        def _start_job_reader(sid: str, proc: subprocess.Popen, t0: float) -> None:
+            job = _get_job(sid)
+
+            def _fmt(buf_lines):
+                return "\n".join(buf_lines[-120:]) if buf_lines else "… در حال دریافت خروجی …"
+
+            def _reader():
+                buf = list(job.get("buf") or [])
+                n = 0
+                partial = b""
+                log_fh = None
+                _file_pending = []
+                _file_t = time.time()
+                _meta_t = time.time()
+                try:
+                    os.makedirs(SESS_DIR, exist_ok=True)
+                    log_fh = open(os.path.join(SESS_DIR, f"{sid}.log"), "a",
+                                  encoding="utf-8", buffering=8192)
+                except Exception:
+                    log_fh = None
+                try:
+                    stream = proc.stdout
+                    fd = None
+                    try:
+                        fd = stream.fileno()
+                    except Exception:
+                        fd = None
+                    while True:
+                        with job["lock"]:
+                            if job.get("proc") is None and not job.get("running"):
+                                break
+                        ended = proc.poll() is not None
+                        chunk = b""
+                        try:
+                            if fd is not None:
+                                import select as _sel
+                                try:
+                                    ready, _, _ = _sel.select([stream], [], [], 0.25)
+                                except Exception:
+                                    ready = [stream]
+                                if ready:
+                                    chunk = os.read(fd, 8192)
+                            else:
+                                chunk = stream.read(4096) if stream else b""
+                        except Exception:
+                            chunk = b""
+                        if chunk:
+                            if isinstance(chunk, str):
+                                chunk = chunk.encode("utf-8", "replace")
+                            partial += chunk
+                            while b"\n" in partial:
+                                line, partial = partial.split(b"\n", 1)
+                                text = line.decode("utf-8", "replace").rstrip("\r")
+                                buf.append(text)
+                                if log_fh is not None:
+                                    _file_pending.append(text)
+                                if len(buf) > 400:
+                                    del buf[:-300]
+                                with job["lock"]:
+                                    job["buf"] = buf
+                                    job["log"] = _fmt(buf)
+                                    job["ts"] = time.time()
+                                n += 1
+                            _now = time.time()
+                            if log_fh is not None and (_file_pending
+                                    and (_now - _file_t >= 2.0
+                                         or len(_file_pending) >= 64)):
+                                try:
+                                    log_fh.write("\n".join(_file_pending) + "\n")
+                                    log_fh.flush()
+                                except Exception:
+                                    log_fh = None
+                                _file_pending = []
+                                _file_t = _now
+                            if _now - _meta_t >= 3.0:
+                                _meta_t = _now
+                                try:
+                                    _persist_job_meta(sid)
+                                except Exception:
+                                    pass
+                        elif ended:
+                            break
+                        else:
+                            time.sleep(0.05)
+                    if partial.strip():
+                        _tail_txt = partial.decode("utf-8", "replace").rstrip("\r")
+                        buf.append(_tail_txt)
+                        if log_fh is not None:
+                            _file_pending.append(_tail_txt)
+                    if log_fh is not None and _file_pending:
+                        try:
+                            log_fh.write("\n".join(_file_pending) + "\n")
+                            log_fh.flush()
+                        except Exception:
+                            pass
+                        _file_pending = []
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                except Exception as e:
+                    with job["lock"]:
+                        job["log"] = (job.get("log") or "") + f"\n⚠ reader: {e}"
+                    _append_job_logfile(sid, f"⚠ reader: {e}")
+                finally:
+                    if log_fh is not None:
+                        try:
+                            log_fh.close()
+                        except Exception:
+                            pass
+                    log_fh = None
+                    rc = None
+                    try:
+                        rc = proc.poll()
+                    except Exception:
+                        pass
+                    _user_stop = True
+                    try:
+                        with job["lock"]:
+                            _user_stop = (job.get("proc") is None
+                                          or not job.get("running"))
+                    except Exception:
+                        _user_stop = True
+                    if not _user_stop and rc not in (None, 0, -15, -9, 15, 9):
+                        _fo_cmd = None
+                        _fo_cands = []
+                        _fo_env = None
+                        try:
+                            with job["lock"]:
+                                _fo_cmd = job.pop("failover_cmd", None)
+                                _fo_cands = job.pop("failover_cands", None) or []
+                                _fo_env = job.pop("failover_env", None)
+                        except Exception:
+                            _fo_cmd = None
+                        if _fo_cmd and _fo_cands:
+                            try:
+                                if _auto_failover(sid, _fo_cmd, _fo_cands,
+                                                  _fo_env):
+                                    return
+                            except Exception as _fe:
+                                print(f"[!] auto-failover: {_fe}")
+                    with job["lock"]:
+                        if job.get("proc") is proc:
+                            job["proc"] = None
+                        job["running"] = False
+                        job["returncode"] = rc
+                        job["buf"] = buf
+                        if buf:
+                            job["log"] = _fmt(buf)
+                        job["ts"] = time.time()
+                        job["done_event"] = True
+                    if rc == 0:
+                        try:
+                            _finalize_job_success(sid)
+                        except Exception as e:
+                            with job["lock"]:
+                                job["log"] = (job.get("log") or "") + f"\n⚠ finalize: {e}"
+                    elif rc not in (None, 0) and rc not in (-15, -9, 15, 9):
+                        with job["lock"]:
+                            job["log"] = (job.get("log") or "") + f"\n\n❌ خطا — کد خروج {rc}"
+                        _append_job_logfile(sid, f"❌ خطا — کد خروج {rc}")
+                    _persist_job_meta(sid)
+
+            threading.Thread(target=_reader, daemon=True, name=f"manga-job-{sid[:8]}").start()
+
+            def _auto_failover(sid: str, cmd: list, cands: list,
+                               env=None) -> bool:
+                if not cmd or not cands:
+                    return False
+                job = _get_job(sid)
+                prov, label, base, key, mdl = list(cands[0])[:5]
+                rest = list(cands[1:])
+
+                def _patch(flag, value, keep=False):
+                    for i, a in enumerate(cmd):
+                        if a == flag and i + 1 < len(cmd):
+                            if value or keep:
+                                cmd[i + 1] = str(value)
+                                return True
+                            del cmd[i:i + 2]
+                            return True
+                    if value:
+                        cmd.extend([flag, str(value)])
+                        return True
+                    return False
+
+                _patch("--provider", prov, keep=True)
+                if not _patch("--api-key", key) and key:
+                    cmd.extend(["--api-key", str(key)])
+                if prov == "custom" and base:
+                    _patch("--api-base", base, keep=True)
+                elif prov == "gemini":
+                    for i, a in enumerate(cmd):
+                        if a == "--api-base":
+                            del cmd[i:i + 2]
+                            break
+                if mdl:
+                    _patch("--model", mdl, keep=True)
+                _banner = (f"\n🤖 auto: مدلِ قبلی نشست (کد خروج غیرصفر) — "
+                           f"تلاش با مدلِ بعدی «{label}»…")
+                _env = dict(env) if env else os.environ.copy()
+                _env.setdefault("PYTHONUNBUFFERED", "1")
+                _env.setdefault("PYTHONIOENCODING", "utf-8")
+                try:
+                    proc2 = subprocess.Popen(
+                        cmd, cwd=HERE, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=_env, bufsize=0, start_new_session=True)
+                except Exception as e:
+                    with job["lock"]:
+                        job["log"] = (job.get("log") or "") + \
+                            f"\n❌ auto-failover اجرا نشد: {e}"
+                    _append_job_logfile(sid, f"❌ auto-failover اجرا نشد: {e}")
+                    _persist_job_meta(sid)
+                    return False
+                with job["lock"]:
+                    _prev_buf = list(job.get("buf") or [])
+                    _prev_buf.append(_banner.strip())
+                    job["buf"] = _prev_buf[-400:]
+                    job["log"] = _fmt(job["buf"])
+                    job["proc"] = proc2
+                    job["running"] = True
+                    job["returncode"] = None
+                    job["done_event"] = False
+                    job["ts"] = time.time()
+                    job["failover_cmd"] = list(cmd)
+                    job["failover_cands"] = [list(c) for c in rest]
+                    job["failover_env"] = dict(_env)
+                _append_job_logfile(sid, _banner.strip())
+                _persist_job_meta(sid)
+                _start_job_reader(sid, proc2, time.time())
+                return True
+
+            def _heartbeat():
+                while True:
+                    with job["lock"]:
+                        if not _job_running(job):
+                            break
+                        buf = list(job.get("buf") or [])
+                        job["log"] = _fmt(buf)
+                        job["ts"] = time.time()
+                    try:
+                        _persist_job_meta(sid)
+                    except Exception:
+                        pass
+                    time.sleep(1.0)
+            threading.Thread(target=_heartbeat, daemon=True, name=f"manga-hb-{sid[:8]}").start()
+
+        session_id = gr.State("")
+        sid_box = gr.Textbox(value="", visible=True, elem_id="manga_sid", label="sid",
+                             elem_classes=["manga-hide-channel"])
+        
+        sid_holder = gr.Textbox(value="", visible=True, elem_id="manga_sid_holder",
+                                label="sid_holder", elem_classes=["manga-hide-channel"])
+
+        run_btn = gr.Button(TX("app.run", "🚀  شروع ترجمه"), variant="primary", elem_id="runbtn")
+
+        with gr.Group(visible=False, elem_id="askmode") as ask_group:
+            gr.HTML(
+                "<div style='text-align:right;font-weight:700;"
+                "margin:2px 0 4px'>"
+                + TX("app.ask_title", "مدل یا پرامپتِ ترجمه عوض شده")
+                + "</div>"
+                "<div style='text-align:right;opacity:.85;font-size:.95em;"
+                "margin-bottom:8px'>"
+                + TX("app.ask_body",
+                     "همان ورودی، ولی تنظیمِ ترجمه با دفعهٔ قبل فرق داره — "
+                     "از کجا ادامه بدم؟")
+                + "</div>")
+            with gr.Row():
+                ask_continue_btn = gr.Button(
+                    TX("app.ask_continue", "ادامه بده (همون‌جا که بود)"),
+                    variant="primary")
+                ask_fresh_btn = gr.Button(
+                    TX("app.ask_fresh", "از اول ترجمه کن"),
+                    variant="stop")
+                ask_cancel_btn = gr.Button(
+                    TX("app.ask_cancel", "بی‌خیال"))
+
+        with gr.Accordion("📡 لاگ زنده", open=True):
+            gr.HTML(
+                f"""
+<div id="manga_status_chip"></div>
+<div class="log-tools" data-sessdir="{SESS_DIR.replace('&', '&amp;').replace('"', '&quot;')}">
+  <button type="button" class="log-tool-btn" id="manga_copy_log" title="کپی متن لاگ">📋 کپی لاگ</button>
+  <button type="button" class="log-tool-btn" id="manga_dl_log" title="دانلودِ فایلِ کاملِ لاگ — از اولِ کار تا همین لحظه">⬇ دانلود لاگ</button>
+</div>
+"""
+            )
+            log_box = _safe(gr.Textbox, lines=16, max_lines=50, autoscroll=True,
+                            show_label=False, interactive=True,
+                            elem_id="manga_live_log",
+                            value=TX("app.log_ph", "— لاگ بعد از شروع ترجمه اینجا می‌آید —"))
+            prog_html = _safe(gr.HTML, elem_id="manga_prog_row",
+                              visible=True, value="")
+
+        html_state = gr.State("")
+        html_debug_state = gr.State("")
+        with gr.Group(elem_classes=["stepcard"], visible=False) as result_group:
+            gr.HTML('<div class="steptitle"><span class="stepnum">📖</span> '
+                    'نمایش</div>')
+            live_btn = _safe(gr.Button, "📖 نمایش", visible=False, elem_id="manga_live_btn")
+            gr.HTML('<div class="livehint" id="manga_live_hint" style="display:none">'
+                    'تا کار در جریان است، هر صفحهٔ جدید خودش داخل نمایش اضافه می‌شود — '
+                    'دکمهٔ 🔍 دیباگ هم داخل خودِ نمایش است</div>')
+            with gr.Row():
+                btn_view = _safe(gr.Button, "👁 نمایش", visible=False,
+                                 elem_id="manga_view_btn")
+                dl_btn = _safe(gr.DownloadButton, label=TX("app.download", "⬇ دانلود"), visible=False)
+            debug_row = gr.Row(visible=False)
+            with debug_row:
+                btn_view_debug = _safe(gr.Button, "🔍 صفحه دیباگ", visible=False,
+                                       elem_id="manga_view_debug_btn")
+                dl_btn_debug = _safe(gr.DownloadButton, label=TX("app.download_debug", "⬇ دانلود دیباگ"), visible=False)
+            viewer_html = gr.HTML(visible=False, elem_id="reader_wrap")
+
+        LS_KEY = "manga_autotranslate_form_v2"
+        JOB_KEY = "manga_job_v1"
+        save_form_js = f"""
+(sid, sidBox, inp, prov, keys, model, fmt, qual, workers, bubbles, timeout, batchw, maxre, reqdelay, temp, topp, readord, cleanm, device, twopass, fake, cleano, think, safety, mtmode, mtcust, glos, brief) => {{
+  try {{
+    const realSid = (sid || sidBox || "").toString().trim();
+    const clean = (v) => {{
+      const s = (v === null || v === undefined) ? "" : String(v).trim();
+      return (s === "null" || s === "undefined") ? "" : s;
+    }};
+    const data = {{
+      sid: realSid,
+      inp: clean(inp),
+      prov: clean(prov),
+      keys: clean(keys),
+      model: clean(model),
+      fmt: clean(fmt),
+      qual: qual,
+      workers: workers,
+      bubbles: bubbles,
+      timeout: timeout,
+      batchw: batchw,
+      maxre: maxre,
+      reqdelay: reqdelay,
+      temp: (temp === null || temp === undefined) ? 0.7 : temp,
+      top_p: (topp === null || topp === undefined) ? 0.9 : topp,
+      readord: readord || "",
+      cleanm: clean(cleanm) || "lama-manga",
+      device: (clean(device) || "auto"),
+      twopass: twopass === null || twopass === undefined ? true : !!twopass,
+      fake_test: !!fake,
+      clean_only: !!cleano,
+      deep_thinking: think === null || think === undefined ? true : !!think,
+      safety_settings: !!safety,
+      max_tokens: clean(mtmode) || "auto",
+      max_tokens_custom: (mtcust === null || mtcust === undefined) ? 4096 : Number(mtcust),
+      glossary_text: clean(glos),
+      story_brief: brief === null || brief === undefined ? false : !!brief,
+      ts: Date.now()
+    }};
+    localStorage.setItem("{LS_KEY}", JSON.stringify(data));
+    try {{
+      const kk = clean(keys);
+      if (kk) localStorage.setItem("manga_keys_v1",
+        JSON.stringify({{ k: kk, ts: Date.now() }}));
+    }} catch (e) {{}}
+    if (realSid) localStorage.setItem("manga_sid", realSid);
+  }} catch (e) {{}}
+  return [];
+}}
+"""
+        save_sid_js = f"""
+(sid, sidBox) => {{
+  try {{
+    const realSid = (sid || sidBox || "").toString().trim();
+    if (realSid) {{
+      localStorage.setItem("manga_sid", realSid);
+      let raw = localStorage.getItem("{LS_KEY}");
+      let data = {{}};
+      try {{ data = raw ? JSON.parse(raw) : {{}}; }} catch (e) {{ data = {{}}; }}
+      data.sid = realSid;
+      data.ts = Date.now();
+      localStorage.setItem("{LS_KEY}", JSON.stringify(data));
+      try {{
+        let jraw = localStorage.getItem("{JOB_KEY}");
+        let job = jraw ? JSON.parse(jraw) : {{}};
+        job.sid = realSid;
+        job.ts = Date.now();
+        localStorage.setItem("{JOB_KEY}", JSON.stringify(job));
+      }} catch (e2) {{}}
+    }}
+  }} catch (e) {{}}
+  return [];
+}}
+"""
+        
+        save_job_js = f"""
+(sid, sidBox, btnLabel, logText) => {{
+  try {{ if (window.__mangaUpdateChip) window.__mangaUpdateChip(logText, btnLabel); }} catch (e) {{}}
+  try {{ if (window.__mangaUpdateProg) window.__mangaUpdateProg(logText, btnLabel); }} catch (e) {{}}
+  try {{
+    const JOB = "{JOB_KEY}";
+    let prev = {{}};
+    try {{ prev = JSON.parse(localStorage.getItem(JOB) || "{{}}"); }} catch (e) {{ prev = {{}}; }}
+    const realSid = (sid || sidBox || "").toString().trim();
+    const btn = (btnLabel || "").toString();
+    const log = (logText || "").toString();
+    const running = btn.indexOf("متوقف") >= 0 || btn.indexOf("⏹") >= 0;
+    const done = log.indexOf("تمام شد") >= 0 || log.indexOf("✅") >= 0
+      || log.indexOf("موفق") >= 0;
+    const job = {{
+      sid: realSid || (prev.sid || ""),
+      btn: btn || (prev.btn || ""),
+      running: running && !done,
+      ts: Date.now()
+    }};
+    localStorage.setItem(JOB, JSON.stringify(job));
+    if (job.sid) localStorage.setItem("manga_sid", job.sid);
+  }} catch (e) {{}}
+  return [];
+}}
+"""
+
+        load_form_js = f"""
+() => {{
+  try {{ window.__mangaLoadJsRan = (window.__mangaLoadJsRan || 0) + 1; }} catch (e) {{}}
+  try {{
+    let raw = localStorage.getItem("{LS_KEY}");
+    if (!raw) {{
+      raw = localStorage.getItem("manga_autotranslate_form_v1");
+      if (raw) {{
+        try {{ localStorage.setItem("{LS_KEY}", raw); }} catch (e) {{}}
+      }}
+    }}
+    try {{
+      const pk = JSON.parse(localStorage.getItem("manga_keys_v1") || "null");
+      if (pk && pk.k) {{
+        if (raw) {{
+          try {{
+            const dk = JSON.parse(raw) || {{}};
+            if (!dk.keys) {{ dk.keys = pk.k; raw = JSON.stringify(dk); }}
+          }} catch (e) {{}}
+        }} else {{
+          raw = JSON.stringify({{ keys: pk.k }});
+        }}
+      }}
+    }} catch (e) {{}}
+    try {{
+      if (raw) {{
+        let dj = {{}};
+        try {{ dj = JSON.parse(raw) || {{}}; }} catch (e) {{ dj = {{}}; }}
+        const gv = (id) => {{
+          try {{
+            const root = document.getElementById(id);
+            if (!root) return "";
+            const el = root.querySelector("input, textarea") || root;
+            return String((el && el.value) || "").trim();
+          }} catch (e) {{ return ""; }}
+        }};
+        let ch = false;
+        const ck = gv("manga_api_keys");
+        if (ck && ck !== String(dj.keys || "")) {{ dj.keys = ck; ch = true;
+          try {{ localStorage.setItem("manga_keys_v1",
+            JSON.stringify({{ k: ck, ts: Date.now() }})); }} catch (e) {{}}
+        }}
+        const cm = gv("manga_model");
+        if (cm && cm !== String(dj.model || "")) {{ dj.model = cm; ch = true; }}
+        if (ch) {{
+          dj.ts = Date.now();
+          const nj = JSON.stringify(dj);
+          try {{ localStorage.setItem("{LS_KEY}", nj); }} catch (e) {{}}
+          raw = nj;
+        }}
+      }}
+    }} catch (e) {{}}
+    const sidOnly = (localStorage.getItem("manga_sid") || "").trim();
+    let job = {{}};
+    try {{ job = JSON.parse(localStorage.getItem("{JOB_KEY}") || "{{}}"); }} catch (e) {{ job = {{}}; }}
+    const jobSid = (job.sid || "").trim();
+    const bestSid = sidOnly || jobSid || "";
+
+    if (!raw) {{
+      if (bestSid) {{
+        return [JSON.stringify({{
+          sid: bestSid,
+          ts: Date.now(),
+          _jobLog: job.log || "",
+          _jobBtn: job.btn || "",
+          _jobRunning: !!job.running
+        }})];
+      }}
+      return [""];
+    }}
+    const d = JSON.parse(raw);
+    if (!d) {{
+      if (bestSid) {{
+        return [JSON.stringify({{
+          sid: bestSid,
+          ts: Date.now(),
+          _jobLog: job.log || "",
+          _jobBtn: job.btn || "",
+          _jobRunning: !!job.running
+        }})];
+      }}
+      try {{
+        const pk = JSON.parse(localStorage.getItem("manga_keys_v1") || "null");
+        if (pk && pk.k) return [JSON.stringify({{ keys: pk.k }})];
+      }} catch (e) {{}}
+      return [""];
+    }}
+    try {{ d.ts = Date.now(); localStorage.setItem("{LS_KEY}", JSON.stringify(d)); }} catch (e) {{}}
+    if (bestSid) d.sid = bestSid;
+    d._jobLog = job.log || "";
+    d._jobBtn = job.btn || "";
+    d._jobRunning = !!job.running;
+    return [JSON.stringify(d)];
+  }} catch (e) {{
+    return [""];
+  }}
+}}
+"""
+
+        client_restore_js = f"""
+() => {{
+  const KEY = "{LS_KEY}";
+  const JOB = "{JOB_KEY}";
+
+  if (!window.__mangaInputGuard) {{
+    window.__mangaInputGuard = true;
+    try {{
+      const markDirty = (e) => {{
+        try {{
+          const t = e.target;
+          if (!(t && t.closest)) return;
+          if (t.closest("#manga_api_keys")) window.__mangaKeysDirty = true;
+          if (t.closest("#manga_model")) window.__mangaModelDirty = true;
+        }} catch (err) {{}}
+      }};
+      const onRealInput = (e) => {{
+        try {{
+          const t = e.target;
+          if (!(t && t.closest)) return;
+          if (!t.closest("#manga_api_keys")) return;
+          if (window.__mangaProgrammaticKey) return;
+          window.__mangaKeysDirty = true;
+          window.__mangaKeysDirtyTs = Date.now();
+        }} catch (err) {{}}
+      }};
+      const onAisInput = (e) => {{
+        try {{
+          const t = e.target;
+          if (!(t && t.closest)) return;
+          if (!t.closest("#manga_aistudio_cookie")) return;
+          const s = String(t.value || "").trim();
+          if (s) localStorage.setItem("manga_aistudio_cookie", s);
+        }} catch (err) {{}}
+      }};
+      document.addEventListener("input", onRealInput, true);
+      document.addEventListener("paste", onRealInput, true);
+      document.addEventListener("input", onAisInput, true);
+    }} catch (e) {{}}
+  }}
+
+  const setVal = (el, val) => {{
+    if (!el || val === undefined || val === null) return;
+    const s = String(val);
+    try {{
+      const proto = el.tagName === "TEXTAREA"
+        ? (window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype)
+        : (window.HTMLInputElement && window.HTMLInputElement.prototype);
+      const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(el, s);
+      else el.value = s;
+    }} catch (e) {{ el.value = s; }}
+    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }};
+
+  const setValQuiet = (el, val) => {{
+    if (!el || val === undefined || val === null) return;
+    const s = String(val);
+    window.__mangaProgrammaticKey = true;
+    try {{
+      const proto = el.tagName === "TEXTAREA"
+        ? (window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype)
+        : (window.HTMLInputElement && window.HTMLInputElement.prototype);
+      const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(el, s);
+      else el.value = s;
+      el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+    }} finally {{
+      try {{ window.__mangaProgrammaticKey = false; }} catch (e) {{}}
+    }}
+  }};
+
+  const findLogEl = () => {{
+    return document.querySelector("#manga_live_log textarea")
+      || document.querySelector('[id*="manga_live_log"] textarea')
+      || (() => {{
+          const areas = Array.from(document.querySelectorAll("textarea"));
+          return areas.sort((a,b) => (b.rows||0)-(a.rows||0))[0] || null;
+        }})();
+  }};
+
+  const findSidEl = () => {{
+    return document.querySelector("#manga_sid textarea")
+      || document.querySelector("#manga_sid input")
+      || document.querySelector('[id*="manga_sid"] textarea')
+      || document.querySelector('[id*="manga_sid"] input');
+  }};
+
+  const byId = (id) => {{
+    const root = document.getElementById(id);
+    if (!root) return null;
+    return root.querySelector("input, textarea, select") || root;
+  }};
+
+  const apply = () => {{
+    try {{
+      let job = {{}};
+      try {{ job = JSON.parse(localStorage.getItem(JOB) || "{{}}"); }} catch (e) {{ job = {{}}; }}
+      const sidOnly = (localStorage.getItem("manga_sid") || job.sid || "").trim();
+      const jobLog = (job.log || "").toString();
+
+      if (sidOnly) {{
+        const sidEl = findSidEl();
+        if (sidEl) setVal(sidEl, sidOnly);
+      }}
+
+      const jobDone = (jobLog || "").indexOf("تمام شد") >= 0 || (jobLog || "").indexOf("✅") >= 0;
+      if (jobDone && job.running) {{
+        try {{
+          job.running = false;
+          job.btn = "🚀  شروع ترجمه";
+          localStorage.setItem(JOB, JSON.stringify(job));
+        }} catch (e) {{}}
+      }}
+      try {{ if (window.__mangaUpdateProg) window.__mangaUpdateProg(jobLog, job.btn || ""); }} catch (e) {{}}
+
+      if (jobLog && jobLog.indexOf("— لاگ بعد") !== 0) {{
+        const logEl = findLogEl();
+        if (logEl) {{
+          const cur = (logEl.value || "").trim();
+          if (!cur || cur.indexOf("— لاگ بعد") === 0 || jobLog.length >= cur.length) {{
+            setVal(logEl, jobLog);
+            try {{ logEl.scrollTop = logEl.scrollHeight; }} catch (e) {{}}
+          }}
+        }}
+      }}
+
+      let raw = localStorage.getItem(KEY) || localStorage.getItem("manga_autotranslate_form_v1");
+      if (raw) {{
+        const d = JSON.parse(raw);
+        if (d) {{
+          let curProv = "";
+          try {{
+            const pe = document.querySelector("#manga_provider_row input, #manga_provider_row select, #manga_provider_row textarea");
+            curProv = String((pe && pe.value) || "").trim();
+          }} catch (e) {{ curProv = ""; }}
+          const sameProv = !d.prov || !curProv
+            || String(d.prov).trim() === curProv;
+          if (sameProv) {{
+            const kEl = byId("manga_api_keys") || document.querySelector('input[type="password"]');
+            const curKeys = (kEl && kEl.value || "").trim();
+            if (d.keys) {{
+              const kk = String(d.keys);
+              if (!curKeys) {{
+                if (kEl) setValQuiet(kEl, kk);
+                window.__mangaKeysDirty = false;
+              }} else if (!window.__mangaKeysDirty) {{
+                if (kEl && curKeys !== kk) setValQuiet(kEl, kk);
+              }}
+            }}
+            if (d.model && !window.__mangaModelDirty) {{
+              const mRaw = String(d.model || "");
+              const mClean = mRaw.replace(/[\\'\\"\\[\\]{{}}()<>]+/g, "")
+                                 .replace(/\\s+/g, " ").trim();
+              if (mClean) {{
+                const m = byId("manga_model");
+                if (m) setVal(m, mClean);
+                if (mClean !== mRaw) {{
+                  try {{ d.model = mClean; localStorage.setItem(KEY, JSON.stringify(d)); }} catch (e) {{}}
+                }}
+              }}
+            }}
+          }}
+        }} else {{
+          try {{
+            const pk2 = JSON.parse(localStorage.getItem("manga_keys_v1") || "null");
+            if (pk2 && pk2.k) {{
+              const kEl = byId("manga_api_keys")
+                || document.querySelector('input[type="password"]');
+              const curKeys = (kEl && kEl.value || "").trim();
+              if (!curKeys) {{
+                if (kEl) setValQuiet(kEl, pk2.k);
+                window.__mangaKeysDirty = false;
+              }} else if (!window.__mangaKeysDirty) {{
+                if (kEl && curKeys !== String(pk2.k)) setValQuiet(kEl, pk2.k);
+              }}
+            }}
+          }} catch (e) {{}}
+        }}
+      }}
+
+      try {{
+        let _fp = null;
+        try {{ _fp = JSON.parse(localStorage.getItem(KEY) || "null"); }} catch (e2) {{ _fp = null; }}
+        const _wp = (_fp && _fp.prov) ? String(_fp.prov) : "";
+        if (_wp) {{
+          const pw = byId("manga_cm_prov_want");
+          if (pw && (pw.value || "") !== _wp) setVal(pw, _wp);
+        }}
+      }} catch (e) {{}}
+      try {{
+        const _rh = String(location.hostname || "").toLowerCase();
+        const _rLocal = (!_rh || _rh === "localhost" || _rh === "127.0.0.1"
+                         || _rh === "::1" || _rh.endsWith(".local"));
+        if (!_rLocal) {{
+          const _rf = byId("manga_remote_flag");
+          if (_rf && (_rf.value || "") !== "1") setVal(_rf, "1");
+        }}
+      }} catch (e) {{}}
+      try {{
+        const cmRaw = (localStorage.getItem("manga_custom_models") || "").trim();
+        if (cmRaw && cmRaw.charAt(0) === "[") {{
+          const cmEl = byId("manga_cm_restore");
+          if (cmEl && (cmEl.value || "") !== cmRaw) setVal(cmEl, cmRaw);
+        }}
+      }} catch (e) {{}}
+      try {{
+        const aisRaw = (localStorage.getItem("manga_aistudio_cookie") || "").trim();
+        if (aisRaw) {{
+          const aisEl = byId("manga_aistudio_cookie");
+          if (aisEl && String(aisEl.value || "") !== aisRaw) setValQuiet(aisEl, aisRaw);
+        }}
+      }} catch (e) {{}}
+    }} catch (e) {{ console.warn("manga restore", e); }}
+  }};
+
+  apply();
+  [100, 300, 600, 1000, 2000, 3500, 5000, 8000, 12000].forEach((t) => setTimeout(apply, t));
+
+  try {{
+    const saveFromDom = () => {{
+      try {{
+        const logEl = findLogEl();
+        if (!logEl) return;
+        const log = logEl.value || "";
+        if (!log || log.indexOf("— لاگ بعد") === 0) return;
+        let job = {{}};
+        try {{ job = JSON.parse(localStorage.getItem(JOB) || "{{}}"); }} catch (e) {{ job = {{}}; }}
+        if (job.running && job.sid && job.log && job.log.length > log.length + 30) return;
+        if (job.running && job.log && (!log || log.indexOf("— لاگ بعد") === 0)) return;
+        const sidLs = (localStorage.getItem("manga_sid") || "").trim();
+        const sid = (job.running && job.sid) ? job.sid : (sidLs || job.sid || "");
+        const runRoot = document.getElementById("runbtn");
+        const btn = runRoot ? (runRoot.querySelector("button") || runRoot) : null;
+        const btnT = btn ? (btn.textContent || "") : "";
+        const runningNow = btnT.indexOf("متوقف") >= 0 || btnT.indexOf("⏹") >= 0;
+        if (job.running && !runningNow && job.log && log.length <= job.log.length + 5) {{
+          return;
+        }}
+        if (job.log && job.log.length > log.length + 50) return;
+        job.sid = sid;
+        job.log = (job.log && job.log.length > log.length) ? job.log : log;
+        job.ts = Date.now();
+        if (btnT) {{
+          job.btn = btnT;
+          job.running = runningNow || !!job.running;
+        }}
+        localStorage.setItem(JOB, JSON.stringify(job));
+        if (sid) localStorage.setItem("manga_sid", sid);
+      }} catch (e) {{}}
+    }};
+    const obs = new MutationObserver(() => saveFromDom());
+    const startObs = () => {{
+      const root = document.getElementById("manga_live_log") || document.body;
+      if (root) obs.observe(root, {{ childList: true, subtree: true, characterData: true }});
+    }};
+    startObs();
+    setTimeout(startObs, 800);
+    setInterval(saveFromDom, 2000);
+  }} catch (e) {{}}
+
+  const syncSidHolder = () => {{
+    try {{
+      let job = {{}};
+      try {{ job = JSON.parse(localStorage.getItem(JOB) || "{{}}"); }} catch (e) {{ job = {{}}; }}
+      const sid = (localStorage.getItem("manga_sid") || job.sid || "").trim();
+      if (!sid) return;
+      const el = document.querySelector("#manga_sid_holder textarea")
+        || document.querySelector("#manga_sid_holder input")
+        || document.querySelector('[id*="manga_sid_holder"] textarea')
+        || document.querySelector('[id*="manga_sid_holder"] input');
+      if (!el) return;
+      if ((el.value || "").trim() === sid) return;
+      setVal(el, sid);
+    }} catch (e) {{}}
+  }};
+  syncSidHolder();
+  setInterval(syncSidHolder, 1000);
+  [200, 500, 1000, 2000, 4000].forEach((t) => setTimeout(syncSidHolder, t));
+
+  try {{
+    const attachFollow = () => {{
+      const ta = findLogEl();
+      if (!ta || ta._mangaFollowBound) return;
+      ta._mangaFollowBound = true;
+      ta._mangaFollow = true;
+      ta._mangaLogLen = (ta.value || "").length;
+      const atBottom = () => {{
+        try {{ return ta.scrollTop + ta.clientHeight >= ta.scrollHeight - 28; }}
+        catch (e) {{ return true; }}
+      }};
+      ta.addEventListener("scroll", () => {{ ta._mangaFollow = atBottom(); }}, {{passive: true}});
+      ta.addEventListener("wheel", () => {{ ta._mangaFollow = atBottom(); }}, {{passive: true}});
+      ta.addEventListener("touchmove", () => {{ ta._mangaFollow = false; }}, {{passive: true}});
+      ta.addEventListener("keydown", (ev) => {{
+        const k = ev.key || "";
+        if (k === "ArrowUp" || k === "PageUp" || k === "Home") ta._mangaFollow = false;
+        if (k === "ArrowDown" || k === "PageDown" || k === "End") ta._mangaFollow = true;
+      }});
+      setInterval(() => {{
+        const len = (ta.value || "").length;
+        if (len !== ta._mangaLogLen) {{
+          const reset = len < ta._mangaLogLen;
+          ta._mangaLogLen = len;
+          if (ta._mangaFollow || reset) {{
+            try {{ ta.scrollTop = ta.scrollHeight; }} catch (e) {{}}
+          }}
+        }}
+      }}, 300);
+    }};
+    attachFollow();
+    [1200, 4000].forEach((t) => setTimeout(attachFollow, t));
+  }} catch (e) {{}}
+
+  try {{
+    const attachEye = () => {{
+      const kb = document.getElementById("manga_api_keys");
+      if (!kb) return;
+      const inp = kb.querySelector("input");
+      if (!inp || inp.dataset.mangaEyeBound) return;
+      inp.dataset.mangaEyeBound = "1";
+      const host = inp.closest(".input-container")
+        || inp.closest(".wrap") || inp.parentElement;
+      if (!host) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "manga-eye";
+      btn.setAttribute("aria-label", "نمایش / مخفی کردن کلید");
+      btn.title = "نمایش / مخفی کردن کلید";
+      const paint = () => {{
+        inp.type = window.__mangaKeysShown ? "text" : "password";
+        btn.textContent = window.__mangaKeysShown ? "🙈" : "👁";
+        btn.classList.toggle("on", !!window.__mangaKeysShown);
+      }};
+      btn.addEventListener("click", (ev) => {{
+        ev.preventDefault();
+        ev.stopPropagation();
+        window.__mangaKeysShown = !window.__mangaKeysShown;
+        paint();
+      }});
+      host.appendChild(btn);
+      paint();
+    }};
+    attachEye();
+    [300, 800, 1500, 3000, 5000].forEach((t) => setTimeout(attachEye, t));
+    if (!window.__mangaEyeObs) {{
+      let pend = false;
+      window.__mangaEyeObs = new MutationObserver(() => {{
+        if (pend) return;
+        pend = true;
+        requestAnimationFrame(() => {{ pend = false; attachEye(); }});
+      }});
+      try {{
+        window.__mangaEyeObs.observe(document.body,
+          {{ childList: true, subtree: true }});
+      }} catch (e) {{}}
+    }}
+  }} catch (e) {{}}
+
+  try {{
+    const attachTokTip = () => {{
+      const root = document.getElementById("manga_token_btn");
+      const el = root ? (root.tagName === "BUTTON" ? root
+        : root.querySelector("button")) : null;
+      if (el && !el.dataset.mangaTokTip) {{
+        el.dataset.mangaTokTip = "1";
+        el.title = "دریافت توکن — سایتِ همان انتخاب (Gemini → aistudio؛ سرویسِ دلخواه → سایتِ خودش)";
+        el.setAttribute("aria-label", el.title);
+      }}
+    }};
+    attachTokTip();
+    [300, 1500, 5000].forEach((t) => setTimeout(attachTokTip, t));
+  }} catch (e) {{}}
+
+  return [];
+}}
+"""
+
+        def _do_test_key(provider_v, api_keys_v, model_v, api_base_v,
+                         models_v=None, aistudio_cookie_v=None):
+            prov = str(provider_v or "").strip()
+            if prov == "aistudio":
+                try:
+                    from manga import aistudio_cookie_status
+                    _ok, _msg = aistudio_cookie_status(
+                        str(aistudio_cookie_v or ""))
+                    return gr.update(value=("✔ " if _ok else "✘ ") + _msg,
+                                     visible=True)
+                except Exception as _e:
+                    return gr.update(value=f"خطا در تست: {_e}", visible=True)
+            if not str(api_keys_v or "").strip():
+                api_keys_v = os.environ.get("GEMINI_API_KEY", "").strip()
+            try:
+                from manga import test_api_keys, format_key_test_text
+            except Exception as e:
+                return gr.update(value=f"خطا در تست: {e}", visible=True)
+            prov = str(provider_v or "").strip()
+            if prov == "auto":
+                lines = []
+                _cands = [("Gemini", "gemini", "", str(api_keys_v or ""),
+                           _model_str(model_v))]
+                for m in (models_v or []):
+                    if isinstance(m, dict) and str(m.get("name") or "").strip():
+                        _cands.append((str(m.get("name")).strip(), "custom",
+                                       str(m.get("api_base") or ""),
+                                       str(m.get("api_key") or ""),
+                                       str(m.get("model") or "")))
+                for _lb, _cp, _cb, _ck, _cm in _cands:
+                    try:
+                        _r = test_api_keys(_ck, _cp, _cb, model=_cm)
+                        lines.append(f"—— {_lb} ——\n" + format_key_test_text(_r))
+                    except Exception as _e:
+                        lines.append(f"—— {_lb} ——\nخطا: {_e}")
+                return gr.update(value="\n\n".join(lines), visible=True)
+            _nm = resolve_ai_named(models_v, prov,
+                                   str(api_keys_v or ""), _model_str(model_v))
+            if _nm is not None:
+                prov, api_base_v, api_keys_v, model_v = _nm
+            try:
+                res = test_api_keys(api_keys_v or "", prov or "gemini",
+                                    api_base_v or "", model=model_v or "")
+                txt = format_key_test_text(res)
+                return gr.update(value=txt, visible=True)
+            except Exception as e:
+                return gr.update(value=f"خطا در تست: {e}", visible=True)
+
+        def run_translation(sid, sid_box_v, inp_path_v, upload, provider_v, api_keys_v, model_v,
+                            ocr_lang_v,
+                            out_fmt_v, quality_v,
+                            workers_v, bubbles_v, timeout_v,
+                            batchw_v, maxre_v, reqdelay_v, temp_v, top_p_v, readord_v,
+                            clean_method_v, device_v, two_pass_v,
+                            fake_test_v, clean_only_v, web_debug_v, prompt_mode_v, prompt_body_v,
+                            api_base_v,
+                            aistudio_cookie_v,
+                            thinking_v, safety_v, max_tokens_v, max_tokens_custom_v,
+                            models_v,
+                            glossary_text_v, story_brief_v):
+            _t_prep = time.time()
+            _cfg_keys = ""
+            try:
+                if _keys_disk_allowed():
+                    _cfg_keys = str(load_config().get("gemini_keys")
+                                    or "").strip()
+            except Exception:
+                _cfg_keys = ""
+            if not str(api_keys_v or "").strip():
+                api_keys_v = ((_cfg_keys
+                               if _keys_disk_allowed() else "")
+                              or os.environ.get("GEMINI_API_KEY", "").strip())
+            elif str(api_keys_v or "").strip() != _cfg_keys:
+                try:
+                    if _keys_disk_allowed():
+                        _c = load_config()
+                        _c["gemini_keys"] = str(api_keys_v or "").strip()
+                        save_config(_c)
+                except Exception:
+                    pass
+            ocr_lang_v = _ocr_lang_norm(ocr_lang_v)
+            sid = (sid or sid_box_v or "").strip()
+            sid = _find_active_sid(sid) or sid
+            if not sid:
+                sid = _new_sid()
+            try:
+                _web_touch(sid)
+            except Exception:
+                pass
+
+            job = _get_job(sid)
+            def _pack(btn, log, dl=None, view=None, group=None, viewer=None, html="",
+                      dl_dbg=None, view_dbg=None, dbg_row=None, html_dbg="",
+                      modal=None):
+                return (
+                    sid,
+                    gr.update(value=sid),
+                    gr.update(value=btn),
+                    gr.update(value=log),
+                    dl if dl is not None else gr.update(),
+                    gr.update(visible=False),
+                    group if group is not None else gr.update(),
+                    viewer if viewer is not None else gr.update(),
+                    html if html is not None else gr.update(),
+                    gr.update(visible=False),
+                    gr.update(visible=False),
+                    gr.update(visible=False),
+                    gr.update(),
+                    modal if modal is not None else gr.update(visible=False),
+                )
+
+            with job["lock"]:
+                running_now = _job_running(job)
+            if running_now:
+                _kill_job(sid)
+                msg = job.get("log") or "⏹ ترجمه متوقف شد.\n(پروسه manga.py بسته شد)"
+                return _pack("🚀  شروع ترجمه", msg)
+
+            up_files = upload if isinstance(upload, (list, tuple)) else (
+                [upload] if upload else [])
+            up_files = [u for u in up_files if u and os.path.isfile(u)]
+            src = (inp_path_v or "").strip()
+            multi_base = ""
+            _batch_no_stitch = False
+            if up_files:
+                if len(up_files) == 1:
+                    try:
+                        _sdir1 = os.path.join(OUT_DIR, sid[:12],
+                                              "input_batch", "single")
+                        os.makedirs(_sdir1, exist_ok=True)
+                        _dst1 = os.path.join(
+                            _sdir1, os.path.basename(up_files[0]))
+                        shutil.copyfile(up_files[0], _dst1)
+                        src = _dst1
+                    except Exception:
+                        src = up_files[0]
+                else:
+                    batch_dir = os.path.join(OUT_DIR, sid[:12], "input_batch")
+                    shutil.rmtree(batch_dir, ignore_errors=True)
+                    os.makedirs(batch_dir, exist_ok=True)
+                    for bi, bf in enumerate(sorted(up_files, key=natural_key), 1):
+                        ext_b = os.path.splitext(bf)[1].lower() or ".bin"
+                        try:
+                            shutil.copyfile(bf, os.path.join(
+                                batch_dir, f"file_{bi:03d}{ext_b}"))
+                        except Exception:
+                            shutil.copyfile(bf, os.path.join(
+                                batch_dir, f"file_{bi:03d}" + ext_b.replace(".", "_")))
+                    _bf_sorted = sorted(os.listdir(batch_dir))
+                    src = ",".join(
+                        os.path.join(batch_dir, _bn) for _bn in _bf_sorted)
+                    _batch_no_stitch = True
+                    _mb = smart_output_base(up_files[0]) or "batch"
+                    multi_base = re.sub(r'[\\/:*?"<>|]+', "_", _mb)[:60] \
+                        + f"_{len(up_files)}files"
+
+            if "data:image/" in src:
+                try:
+                    src = _stage_data_urls(
+                        src, os.path.join(OUT_DIR, sid[:12], "input_b64"))
+                except Exception:
+                    pass
+
+            if not src:
+                return _pack("🚀  شروع ترجمه",
+                             "❌ ورودی خالی است — فایل آپلود کنید یا URL بدهید.")
+
+            try:
+                if any(not os.path.isfile(os.path.join(FONT_DIR, _fb[1]))
+                       for _fb in FONT_BUNDLES):
+                    download_fonts(log=lambda *_a: None)
+            except Exception:
+                pass
+
+            font_v = find_font()
+            if not font_v or not os.path.isfile(font_v):
+                return _pack("🚀  شروع ترجمه",
+                             "❌ فونت فارسی روی سرور نیست — Mikhak-Bold.ttf را در fonts/ بگذارید.")
+
+            prov_s = str(provider_v or "").strip()
+            _models_now = [m for m in (models_v or [])
+                           if isinstance(m, dict)
+                           and str(m.get("name") or "").strip()]
+            _auto_log_lines = []
+            _auto_rest = []
+            _named = resolve_ai_named(_models_now, prov_s,
+                                      str(api_keys_v or ""), _model_str(model_v))
+            if _named is not None:
+                prov_s, api_base_v, api_keys_v, model_v = _named
+                provider_v = prov_s
+                _auto_log_lines.append(
+                    f"🎯 مدلِ انتخابیِ شما از «لیست مدل‌ها» استفاده میشود "
+                    f"(provider={prov_s}، model={str(model_v or '')[:40]}) — فقط همین.")
+            elif prov_s == "auto":
+                _ap, _ab, _ak, _am, _auto_log_lines, _auto_rest = resolve_ai_auto(
+                    _models_now, str(api_keys_v or ""), _model_str(model_v))
+                if not _ap:
+                    return _pack(
+                        "🚀  شروع ترجمه",
+                        "❌ حالتِ auto: هیچ مدلِ در دسترسی نبود:\n"
+                        + "\n".join(_auto_log_lines)
+                        + "\n   یک کلیدِ Gemini وارد کنید یا مدلِ سفارشیِ خود را "
+                          "به «لیست مدل‌ها» اضافه کنید.")
+                prov_s, api_base_v, api_keys_v, model_v = _ap, _ab, _ak, _am
+                provider_v = prov_s
+            elif prov_s and prov_s not in ("gemini", "custom", "aistudio"):
+                return _pack(
+                    "🚀  شروع ترجمه",
+                    f"❌ مدلِ «{prov_s}» در «لیست مدل‌ها» پیدا نشد — بعد از رفرش، "
+                    f"مدلهایِ ذخیرهشده دوباره بار می‌شوند؛ "
+                    f"انتخابش کن و دوباره شروع بزن (به Gemini برنمی‌گردیم).")
+            if prov_s == "aistudio":
+                _ais_ck = str(aistudio_cookie_v or "").strip()
+                if not _ais_ck:
+                    return _pack(
+                        "🚀  شروع ترجمه",
+                        "❌ حالت aistudio به کوکی نیاز دارد — دکمهٔ «دانلود افزونهٔ کوکی» "
+                        "را بزن، افزونه را در کروم/اج نصب کن، در افزونه دکمهٔ «دریافت کوکی» "
+                        "را بزن و خروجی base64 را در کادر بچسبان و «ثبت و ذخیرهٔ همهٔ "
+                        "جیمیل‌ها» را بزن.")
+                try:
+                    import base64 as _b64m
+                    from manga import aistudio_normalize_cookie as _ais_norm
+                    _ais_raw = _ais_norm(_ais_ck)
+                    if _ais_raw:
+                        _ais_ck = _b64m.b64encode(
+                            _ais_raw.encode("utf-8")).decode("ascii")
+                except Exception:
+                    pass
+                api_keys_v = _ais_ck
+                if not _model_str(model_v).strip():
+                    model_v = "gemini-2.5-flash"
+            if prov_s == "custom":
+                _ab = normalize_api_base(str(api_base_v or ""))
+                if not _ab:
+                    return _pack("🚀  شروع ترجمه",
+                                 "❌ provider «custom» به دامنهٔ API معتبر نیاز دارد.\n"
+                                 "   مثال: https://api.example.com/v1\n"
+                                 "   (https:// اگر جا افتاده باشد خودکار اضافه می‌شود.)")
+                if not _model_str(model_v).strip():
+                    return _pack("🚀  شروع ترجمه",
+                                 "❌ provider «custom» به نام مدل نیاز دارد (مثال: gpt-4o-mini).")
+                api_base_v = _ab
+
+            out_fmt_v = str(out_fmt_v or "PDF")
+            if out_fmt_v not in ("PDF", "ZIP", "HTML", "PSD"):
+                out_fmt_v = "PDF"
+            ext = {"PDF": ".pdf", "ZIP": ".zip", "HTML": ".html",
+                   "PSD": ".psd"}[out_fmt_v]
+            base = multi_base or smart_output_base(str(src))
+            user_out_dir = os.path.join(OUT_DIR, sid[:12])
+            os.makedirs(user_out_dir, exist_ok=True)
+            _prev_src = ""
+            with job["lock"]:
+                _prev_src = str(job.get("src") or "")
+            if _web_host():
+                if _prev_src and _prev_src != str(src):
+                    try:
+                        for _n in os.listdir(user_out_dir):
+                            if _n == "input_batch":
+                                continue
+                            _p = os.path.join(user_out_dir, _n)
+                            if os.path.isdir(_p):
+                                shutil.rmtree(_p, ignore_errors=True)
+                            else:
+                                try:
+                                    os.remove(_p)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        for _n in os.listdir(user_out_dir):
+                            _p = os.path.join(user_out_dir, _n)
+                            if os.path.isfile(_p) and _n.lower().endswith(
+                                    (".pdf", ".zip", ".html", ".psd")):
+                                try:
+                                    os.remove(_p)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+            out_v = os.path.join(user_out_dir, base + ext)
+
+            try:
+                _run_sids = set()
+                for _jsid, _jb in list(live_jobs.items()):
+                    try:
+                        if _job_running(_jb):
+                            _run_sids.add(str(_jsid)[:12])
+                    except Exception:
+                        pass
+                for _sn in os.listdir(OUT_DIR):
+                    _sd = os.path.join(OUT_DIR, _sn)
+                    if not os.path.isdir(_sd) or _sn == sid[:12]:
+                        continue
+                    if _sn in _run_sids:
+                        continue
+                    for _cn in os.listdir(_sd):
+                        if not _cn.endswith(".cache"):
+                            continue
+                        _cp = os.path.join(_sd, _cn)
+                        try:
+                            if (time.time() - os.path.getmtime(_cp)) < 900:
+                                continue
+                        except Exception:
+                            pass
+                        print(f"[*] GC کش: {_sn}/{_cn} (سشن غیرفعال)")
+                        shutil.rmtree(_cp, ignore_errors=True)
+            except Exception:
+                pass
+
+            _retranslate = False
+            if not clean_only_v:
+                _instr_sig = str(prompt_body_v or "").strip()
+                if _instr_sig and not is_custom_instruction(_instr_sig):
+                    _instr_sig = ""
+                _mt_mode_q = str(max_tokens_v or "auto").strip().lower()
+                if _mt_mode_q not in ("auto", "8192", "16384", "32768",
+                                      "65536", "custom"):
+                    _mt_mode_q = "auto"
+                if _mt_mode_q == "custom":
+                    try:
+                        _mtc_q = int(max_tokens_custom_v or 4096)
+                    except Exception:
+                        _mtc_q = 4096
+                    _mt_eff_q = max(1024, _mtc_q)
+                elif _mt_mode_q == "auto":
+                    _mt_eff_q = None
+                else:
+                    _mt_eff_q = int(_mt_mode_q)
+                _sig_cur = _trans_sig_of(
+                    prov_s, _model_str(model_v), str(api_base_v or ""),
+                    sanitize_prompt_mode(prompt_mode_v), _instr_sig,
+                    bool(fake_test_v),
+                    (temp_v if temp_v not in (None, "") else 0.7),
+                    (top_p_v if top_p_v not in (None, "") else 0.9),
+                    bool(thinking_v if thinking_v is not None else True),
+                    bool(safety_v),
+                    _mt_eff_q,
+                    brief=bool(story_brief_v),
+                    glossary_sig=_glossary_text_sig(glossary_text_v))
+                _cache_dir_q = _cache_dir_for(out_v)
+                _sig_prev = ""
+                _fake_prev = None
+                try:
+                    with open(os.path.join(_cache_dir_q, "state.json"),
+                              encoding="utf-8") as _fh:
+                        _st_j = json.load(_fh) or {}
+                    _sig_prev = str(_st_j.get("trans_sig") or "")
+                    _fake_prev = _st_j.get("fake")
+                except Exception:
+                    pass
+                _has_progress = False
+                try:
+                    _has_progress = (
+                        os.path.isfile(os.path.join(_cache_dir_q, "trans.json"))
+                        or any(_fn.endswith(".json") for _fn in os.listdir(
+                            os.path.join(_cache_dir_q, "extract"))
+                            if os.path.isfile(os.path.join(
+                                _cache_dir_q, "extract", _fn)))
+                        or any(
+                            (_n == "out" or _n.startswith("out_"))
+                            and os.listdir(os.path.join(_cache_dir_q, _n))
+                            for _n in os.listdir(_cache_dir_q)))
+                except Exception:
+                    _has_progress = False
+                _ask_mode = _ASK_ANSWER.pop(sid, None) or ""
+                if (_has_progress and _sig_prev and _sig_cur
+                        and _sig_prev != _sig_cur):
+                    if (_fake_prev is not None
+                            and bool(_fake_prev) != bool(fake_test_v)):
+                        _retranslate = True
+                    elif _ask_mode == "fresh":
+                        _retranslate = True
+                    elif _ask_mode != "continue":
+                        return _pack(
+                            "🚀  شروع ترجمه",
+                            TX("app.ask_log",
+                               "⏸ مدل یا پرامپتِ ترجمه با دفعهٔ قبل فرق دارد — "
+                               "اول انتخاب کن: همین‌جا ادامه بده یا از اول "
+                               "ترجمه کن؟"),
+                            modal=gr.update(visible=True))
+
+            cmd = [sys.executable, "-u", MANGA_PY, "-i", str(src), "-o", out_v,
+                   "--font", font_v,
+                   "--provider", provider_v,
+                   "--workers", str(int(workers_v)),
+                   "--bubbles-per-request", str(int(bubbles_v)),
+                   "--api-timeout", str(int(timeout_v)),
+                   "--quality", str(int(quality_v)),
+                   "--batch-workers", str(int(batchw_v)),
+                   "--max-retries", str(int(maxre_v)),
+                   "--request-delay", str(float(reqdelay_v)),
+                   "--temperature", str(float(temp_v if temp_v not in (None, "") else 0.7)),
+                   "--top-p", str(float(top_p_v if top_p_v not in (None, "") else 0.9)),
+                   "--reading-order", str(readord_v)]
+            if prov_s == "custom" and str(api_base_v or "").strip():
+                cmd += ["--api-base", str(api_base_v).strip()]
+            klist = [k.strip() for k in (api_keys_v or "").replace(";", ",").split(",") if k.strip()]
+            if klist:
+                cmd += ["--api-key", ",".join(klist)]
+            if ocr_lang_v and str(ocr_lang_v).strip() and str(ocr_lang_v).strip() != "en":
+                cmd += ["--ocr-lang"] + [p for p in str(ocr_lang_v).split() if p]
+            if model_v and _model_str(model_v):
+                cmd += ["--model", _model_str(model_v)]
+            _cm_v = str(clean_method_v or "lama-manga").strip()
+            if _cm_v not in ("lama-manga", "lama-big", "opencv"):
+                _cm_v = "lama-manga"
+            cmd += ["--clean-method", _cm_v]
+            _dv_v = str(device_v or "auto").strip().lower()
+            if _dv_v not in ("auto", "cpu", "gpu"):
+                _dv_v = "auto"
+            if _dv_v != "auto":
+                cmd += ["--device", _dv_v]
+            if _batch_no_stitch:
+                cmd += ["--stitch-max-height", "0"]
+            if not two_pass_v:
+                cmd += ["--no-two-pass-ocr"]
+            if fake_test_v:
+                cmd += ["--fake-translate"]
+            if clean_only_v:
+                cmd += ["--clean-only"]
+            if _retranslate:
+                cmd += ["--translate-retranslate"]
+            if web_debug_v:
+                cmd += ["--debug"]
+            cmd += [("--deep-thinking"
+                     if (thinking_v is None or bool(thinking_v))
+                     else "--no-deep-thinking")]
+            if safety_v:
+                cmd += ["--safety-settings"]
+            _mt_mode_c = str(max_tokens_v or "auto").strip().lower()
+            if _mt_mode_c not in ("auto", "8192", "16384", "32768",
+                                  "65536", "custom"):
+                _mt_mode_c = "auto"
+            cmd += ["--max-tokens", _mt_mode_c]
+            if _mt_mode_c == "custom":
+                try:
+                    _mtc_c = int(max_tokens_custom_v or 4096)
+                except Exception:
+                    _mtc_c = 4096
+                cmd += ["--max-tokens-custom", str(max(1024, _mtc_c))]
+            instr_text = str(prompt_body_v or "").strip()
+            if is_custom_instruction(instr_text):
+                instr_path = os.path.join(user_out_dir, "instruction_user.txt")
+                with open(instr_path, "w", encoding="utf-8") as _inf:
+                    _inf.write(instr_text + "\n")
+                cmd += ["--instruction", instr_path]
+            cmd += ["--prompt-mode", sanitize_prompt_mode(prompt_mode_v)]
+            _glos_txt = str(glossary_text_v or "").strip()
+            try:
+                _glos_dir = os.path.join(WORK_DIR, "glossary")
+                os.makedirs(_glos_dir, exist_ok=True)
+                _glos_path = os.path.join(_glos_dir, "glossary_user.txt")
+                _learned = os.path.join(_glos_dir, "glossary.json")
+                _merged: dict = {}
+                try:
+                    if os.path.isfile(_learned):
+                        with open(_learned, encoding="utf-8") as _lf:
+                            _ld = json.load(_lf) or {}
+                        for _k, _v in _ld.items():
+                            _k2, _v2 = str(_k).strip(), str(_v).strip()
+                            if _k2 and _v2:
+                                _merged[_k2] = _v2
+                except Exception:
+                    _merged = {}
+                for _ln in _glos_txt.splitlines():
+                    _ln = _ln.strip()
+                    if not _ln or _ln.startswith("#"):
+                        continue
+                    for _sep in ("=", ":", "\t"):
+                        if _sep in _ln:
+                            _ks, _vs = _ln.split(_sep, 1)
+                            _ks, _vs = _ks.strip(), _vs.strip()
+                            if _ks and _vs:
+                                _merged[_ks] = _vs
+                            break
+                if _merged:
+                    with open(_glos_path, "w", encoding="utf-8") as _gf:
+                        for _k in sorted(_merged):
+                            _gf.write(f"{_k}={_merged[_k]}\n")
+                    cmd += ["--glossary", _glos_path]
+                    print(f"[*] واژه‌نامه: {len(_merged)} معادل فعال")
+                else:
+                    try:
+                        if os.path.isfile(_glos_path):
+                            os.remove(_glos_path)
+                    except Exception:
+                        pass
+            except Exception as _ge:
+                print(f"[!] واژه‌نامه آماده نشد ({_ge})")
+            if story_brief_v:
+                cmd += ["--brief"]
+            t0 = time.time()
+            try:
+                print(f"[TIME] app-prep={time.time() - _t_prep:.1f}s",
+                      flush=True)
+            except Exception:
+                pass
+            with job["lock"]:
+                _prev_src = str(job.get("src") or "").strip()
+                _prev_sig = str(job.get("src_sig") or "")
+                _sig = _src_signature(src)
+                _same_src = (bool(_prev_src)
+                             and _prev_src == str(src or "").strip()
+                             and _prev_sig == _sig)
+                _keep_log = _same_src and bool((job.get("log") or "").strip()
+                                               or (job.get("buf") or []))
+                _old_log = ""
+                _old_buf = []
+                if _keep_log:
+                    _old_log = str(job.get("log") or "").rstrip() + "\n"
+                    _old_buf = list(job.get("buf") or [])
+                else:
+                    try:
+                        _lf = os.path.join(SESS_DIR, f"{sid}.log")
+                        if os.path.isfile(_lf):
+                            os.remove(_lf)
+                    except Exception:
+                        pass
+                job["result_visible"] = False
+                job["download_path"] = None
+                job["download_debug"] = None
+                job["html_state"] = ""
+                job["html_debug"] = ""
+                job["reader_path"] = None
+                job["reader_debug_path"] = None
+                job["buf"] = _old_buf
+                job["t0"] = t0
+                job["returncode"] = None
+                job["done_event"] = False
+                job["out_v"] = out_v
+                job["src"] = src
+                job["src_sig"] = _sig
+                job["running"] = True
+                job["log"] = _old_log + ("\n".join(_auto_log_lines) + "\n"
+                              if _auto_log_lines else "") + "▶ در حال شروع…"
+                job["ts"] = time.time()
+            _append_job_logfile(
+                sid, f"═══ Manga-AutoTranslate v{APP_VER} — شروعِ کارِ جدید — "
+                     f"{time.strftime('%Y-%m-%d %H:%M:%S')} ═══")
+            if _auto_log_lines:
+                _append_job_logfile(sid, "\n".join(_auto_log_lines))
+
+            live_dir = os.path.join(user_out_dir, "live")
+            shutil.rmtree(live_dir, ignore_errors=True)
+            os.makedirs(live_dir, exist_ok=True)
+            _dbg_on = bool(web_debug_v)
+            live_dbg_dir = ""
+            if _dbg_on:
+                live_dbg_dir = os.path.join(user_out_dir, "live_debug")
+                shutil.rmtree(live_dbg_dir, ignore_errors=True)
+                os.makedirs(live_dbg_dir, exist_ok=True)
+            _live_run_tok = str(int(time.time() * 1000))
+            try:
+                _write_live_reader(live_dir, dbg_dir=live_dbg_dir,
+                                   run=_live_run_tok)
+            except Exception as _e:
+                print(f"[!] نوشتن live_reader.html ناموفق: {_e}")
+            with job["lock"]:
+                job["live_dir"] = live_dir
+                job["live_dbg_dir"] = live_dbg_dir or None
+                job["live_files"] = []
+                job["live_run"] = _live_run_tok
+                _old_slicer = job.get("live_slicer")
+            if _old_slicer:
+                try:
+                    _old_slicer["stop"] = True
+                except Exception:
+                    pass
+            try:
+                _start_live_slicer(live_dir, job)
+            except Exception as _e:
+                print(f"[!] برشکارِ وبِ live ناموفق: {_e}")
+
+            _env = os.environ.copy()
+            _env["PYTHONUNBUFFERED"] = "1"
+            _env["PYTHONIOENCODING"] = "utf-8"
+            _env.pop("MANGA_SPEED_TEST", None)
+            _env["MANGA_LIVE_DIR"] = live_dir
+            if _dbg_on:
+                _env["MANGA_LIVE_DEBUG_DIR"] = live_dbg_dir
+            try:
+                proc = subprocess.Popen(
+                    cmd, cwd=HERE, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=_env,
+                    bufsize=0,
+                    start_new_session=True,
+                )
+            except Exception as e:
+                with job["lock"]:
+                    job["running"] = False
+                    job["log"] = f"❌ اجرا نشد: {e}"
+                _append_job_logfile(sid, f"❌ اجرا نشد: {e}")
+                return _pack("🚀  شروع ترجمه", job["log"])
+
+            with job["lock"]:
+                job["proc"] = proc
+                job["running"] = True
+                job["ts"] = time.time()
+                job["log"] = _old_log + (("\n".join(_auto_log_lines) + "\n")
+                              if _auto_log_lines else "") \
+                    + "▶ شروع شد — لاگ زنده به‌زودی…\n(اگر صفحه را رفرش کنید لاگ از همین جلسه برمی‌گردد)"
+                job["failover_cmd"] = list(cmd)
+                job["failover_cands"] = [list(c) for c in (_auto_rest or [])]
+                job["failover_env"] = dict(_env)
+                job["_meta_restored"] = True
+            _persist_job_meta(sid)
+            _start_job_reader(sid, proc, t0)
+
+            return _pack(
+                "⏹  متوقف ترجمه", job["log"],
+                dl=gr.update(visible=False),
+                view=gr.update(visible=False),
+                group=gr.update(visible=False),
+                dl_dbg=gr.update(visible=False),
+                view_dbg=gr.update(visible=False),
+                dbg_row=gr.update(visible=False),
+            )
+
+        def _on_provider_change(p, models, bank, cur_base, cur_key, cur_model):
+            bank = dict(bank or {})
+            v = str(p or "").strip()
+            on_auto = (v == "auto")
+            is_custom = (v == "custom")
+            is_aistudio = (v == "aistudio")
+            mine = v in _cm_names(models)
+            last = str(bank.get("_last") or "").strip()
+            if last in ("gemini", "custom") and last != v:
+                bank[last] = {"base": str(cur_base or ""),
+                              "key": str(cur_key or ""),
+                              "model": _model_str(cur_model)}
+            bank["_last"] = v
+            saved = bank.get(v) if v in ("gemini", "custom") else {}
+            saved = saved if isinstance(saved, dict) else {}
+            nb = str(saved.get("base") or "")
+            nk = str(saved.get("key") or "")
+            nm = _model_str(saved.get("model"))
+            if not is_custom:
+                nb = ""
+            if on_auto or mine:
+                _gb = bank.get("gemini")
+                _gb = _gb if isinstance(_gb, dict) else {}
+                _gk = str(_gb.get("key") or "").strip()
+                nk = str(cur_key or "").strip() or _gk
+                nm = ""
+            info = _cm_info_html(models, v) if mine else ""
+            row_vis = not on_auto and not mine
+            key_vis = row_vis and not is_aistudio
+            if v == "gemini":
+                _keep_m = _model_str(cur_model)
+                mdl_upd = gr.update(visible=True,
+                                    value=(nm or _keep_m
+                                           or _gemini_default_models_str()),
+                                    label="مدل (ها)")
+            elif is_aistudio:
+                _keep_m = _model_str(cur_model)
+                mdl_upd = gr.update(visible=True,
+                                    value=(nm or _keep_m or "gemini-2.5-flash"),
+                                    label="مدل (ها)")
+            else:
+                mdl_upd = gr.update(visible=row_vis, value=nm,
+                                    label="مدل (ها)")
+            key_upd = gr.update(visible=key_vis, value=("" if is_aistudio else nk))
+            if not nk and str(cur_key or "").strip() and not is_aistudio:
+                key_upd = gr.update(visible=key_vis)
+            return (gr.update(visible=is_custom, value=nb),
+                    gr.update(visible=row_vis),
+                    key_upd,
+                    mdl_upd,
+                    gr.update(visible=is_custom),
+                    gr.update(visible=is_custom),
+                    gr.update(visible=mine, value=info),
+                    gr.update(visible=mine),
+                    bank,
+                    gr.update(visible=mine),
+                    gr.update(visible=False),
+                    gr.update(visible=(v == "gemini")),
+                    gr.update(visible=is_aistudio),
+                    gr.update(visible=is_aistudio))
+
+        def _cm_edit_start(prov, models):
+            nm = str(prov or "").strip()
+            m = next((x for x in (models or [])
+                      if str(x.get("name") or "").strip() == nm), None)
+            if not m:
+                return (gr.update(),) * 9
+            return (gr.update(visible=True,
+                              value=str(m.get("api_base") or "")),
+                    gr.update(visible=True),
+                    gr.update(visible=True,
+                              value=str(m.get("api_key") or "")),
+                    gr.update(visible=True,
+                              value=str(m.get("model") or ""),
+                              label="مدل — شناسهٔ مدل را دستی بنویس | خالی = پیش‌فرض"),
+                    gr.update(visible=False),
+                    gr.update(visible=False),
+                    gr.update(visible=True),
+                    gr.update(visible=False),
+                    gr.update(visible=False))
+
+        def _cm_save_edits(prov, models, base, key, mdl):
+            nm = str(prov or "").strip()
+            new_models = [dict(x) for x in (models or [])]
+            idx = next((i for i, x in enumerate(new_models)
+                        if str(x.get("name") or "").strip() == nm), -1)
+            if idx < 0 or not nm:
+                return (gr.update(),) * 15
+            entry = {"name": nm,
+                     "api_base": str(base or "").strip(),
+                     "api_key": str(key or "").strip(),
+                     "model": _model_str(mdl)}
+            new_models[idx] = entry
+            _link = entry["api_base"] or "Gemini رسمی (بدونِ دامنهٔ سفارشی)"
+            _mdl = f" — مدلِ هوش: {entry['model']}" if entry["model"] else ""
+            msg = (f"✅ ویرایشِ «{nm}» ذخیره شد — لینک: {_link}{_mdl}"
+                   + (" (روی دیسک)" if not _web_host()
+                      else " (در مرورگرِ شما)"))
+            return (*_cm_pack(new_models, nm),
+                    gr.update(visible=True,
+                              value=_cm_info_html(new_models, nm)),
+                    gr.update(visible=False),
+                    gr.update(visible=True),
+                    gr.update(visible=False, value=""),
+                    gr.update(visible=False),
+                    gr.update(visible=False, value=""),
+                    gr.update(visible=False, value=""),
+                    gr.update(visible=False),
+                    gr.update(visible=False),
+                    gr.update(value=msg, visible=True),
+                    gr.update(visible=False))
+
+        try:
+            provider.change(
+                _on_provider_change,
+                inputs=[provider, custom_models_state, fields_bank,
+                        api_base, api_keys, model],
+                outputs=[api_base, api_row, api_keys, model,
+                         add_model_btn, cm_hint_md, cm_info_md,
+                         cm_del_btn, fields_bank,
+                         cm_edit_btn, cm_save_btn, model_ref_btn,
+                         aistudio_row, aistudio_accounts_html],
+                api_name="toggle_custom_base",
+            )
+        except Exception:
+            pass
+        try:
+            provider.change(
+                fn=None,
+                inputs=[provider],
+                outputs=None,
+                js="""(p) => {
+  try {
+    const b = document.getElementById('manga_model_ref');
+    if (b) b.style.display = (String(p || '').trim() === 'gemini') ? '' : 'none';
+  } catch (e) {}
+}""",
+            )
+        except Exception:
+            pass
+
+        try:
+            ai_ext_btn.click(
+                fn=None,
+                inputs=None,
+                outputs=None,
+                js="""() => {
+  try {
+    const urls = [
+      'https://github.com/mohamd1382t-debug/mm/releases/download/models/aistudio-cookie-extension.zip',
+      'https://github.com/mohamd1382t-debug/mm/releases/download/models/aistudio-cookie-extension.zip'
+    ];
+    window.open(urls[0], '_blank', 'noopener');
+  } catch (e) {}
+}""",
+            )
+        except Exception:
+            pass
+
+        try:
+            aistudio_cookie.change(
+                fn=None,
+                inputs=[aistudio_cookie],
+                outputs=None,
+                js="""(v) => {
+  try {
+    if (window.__mangaAis) window.__mangaAis.onPaste(v);
+  } catch (e) {
+    try {
+      const s = String(v || '').trim();
+      if (s) localStorage.setItem('manga_aistudio_cookie', s);
+      else localStorage.removeItem('manga_aistudio_cookie');
+    } catch (e2) {}
+  }
+}""",
+            )
+        except Exception:
+            pass
+
+        try:
+            ai_save_btn.click(
+                fn=None,
+                inputs=[aistudio_cookie],
+                outputs=None,
+                js=_AIS_SAVE_JS,
+            )
+        except Exception:
+            pass
+
+        try:
+            mt_ibtn.click(
+                fn=None,
+                inputs=None,
+                outputs=None,
+                queue=False,
+                js="""() => {
+  try {
+    let fieldText = '';
+    try {
+      const el = document.querySelector('#manga_inp_path textarea')
+              || document.querySelector('[id*="manga_inp_path"] textarea')
+              || document.querySelector('#manga_inp_path input');
+      if (el) fieldText = String(el.value || '').slice(0, 4000);
+    } catch (e) {}
+    if (window.pywebview && window.pywebview.api
+        && window.pywebview.api.openBrowser) {
+      try { window.pywebview.api.openBrowser(fieldText); } catch (e) {}
+      return;
+    }
+    const toUrl = (t) => {
+      t = String(t || '').trim();
+      if (!t) return 'https://www.google.com';
+      if (/^https?:/i.test(t)) return t;
+      if (!/\\s/.test(t) &&
+          /^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+([\\/?#].*)?$/.test(t))
+        return 'https://' + t;
+      return 'https://www.google.com/search?q=' + encodeURIComponent(t);
+    };
+    const first = String(fieldText || '').split(/[\\n,]/)[0] || '';
+    window.open(toUrl(first), '_blank');
+  } catch (e) {
+    try { alert(String(e)); } catch (e2) {}
+  }
+}""",
+            )
+        except Exception:
+            pass
+
+        try:
+            token_btn.click(
+                fn=None,
+                inputs=[provider],
+                outputs=None,
+                js="""(p) => {
+  try {
+    const GEM = 'https://aistudio.google.com/docs/api-key';
+    const gv = (id) => {
+      try {
+        const root = document.getElementById(id);
+        if (!root) return "";
+        const el = root.querySelector("input, textarea") || root;
+        return String((el.value || "")).trim();
+      } catch (e) { return ""; }
+    };
+    const norm = (u) => { try { return new URL(u); } catch (e) {
+      try { return new URL('https://' + u); } catch (e2) { return null; } } };
+    const provInp = (typeof p === 'string' && p.trim())
+      ? p.trim() : gv("manga_provider_row");
+    let models = [];
+    try {
+      models = JSON.parse(gv("manga_cm_json") || "[]") || [];
+    } catch (e) { models = []; }
+    if (!Array.isArray(models) || !models.length) {
+      try {
+        models = JSON.parse(
+          localStorage.getItem("manga_custom_models") || "[]") || [];
+      } catch (e) { models = []; }
+    }
+    if (!Array.isArray(models)) models = [];
+    let url = '';
+    if (provInp === 'aistudio') {
+      url = 'https://aistudio.google.com/';
+    } else if (provInp === 'gemini' || provInp === 'auto' || provInp === '') {
+      url = GEM;
+    } else if (provInp === 'custom') {
+      const u = norm(gv("manga_api_base"));
+      url = u ? u.origin : GEM;
+    } else {
+      const m = models.find(
+        (x) => x && String(x.name || '').trim() === provInp);
+      const b = m ? String(m.api_base || '').trim() : '';
+      const u = b ? norm(b) : null;
+      url = u ? u.origin : GEM;
+    }
+    if (url) window.open(url, '_blank', 'noopener');
+  } catch (e) {}
+}""",
+            )
+        except Exception:
+            pass
+
+        def _refresh_model_list(provider_v, api_keys_v, api_base_v, model_v):
+            prov0 = str(provider_v or "").strip()
+            if prov0 == "aistudio":
+                raise gr.Error(
+                    "روی «aistudio» مدل‌ها با کلید API فهرست نمیشوند — "
+                    "شناسهٔ مدل را دستی بنویس (مثال: gemini-2.5-flash).")
+            try:
+                from manga import list_provider_models
+            except Exception as e:
+                raise gr.Error(f"خطا در بارگذاری: {str(e)[:80]}")
+
+            def _merge_models(cur, fetched):
+                out = []
+                for m in re.split(r"[\s,;\n]+", str(cur or "")):
+                    m = m.strip()
+                    if m and m not in out:
+                        out.append(m)
+                for m in (fetched or []):
+                    m = str(m or "").strip()
+                    if m and m not in out:
+                        out.append(m)
+                return out
+            prov = str(provider_v or "").strip()
+            if prov in ("", "auto"):
+                raise gr.Error("روی «auto» مدلی وارد نمیشود — یک سرویس انتخاب کنید.")
+            _nm = None
+            try:
+                _nm = resolve_ai_named(custom_models_state.value, prov,
+                                       str(api_keys_v or ""),
+                                       _model_str(model_v))
+            except Exception:
+                pass
+            if _nm is not None:
+                _p, _b, _k, _m = _nm
+                prov, api_base_v, api_keys_v = _p, _b, _k
+            models, err = list_provider_models(
+                prov, str(api_keys_v or ""), str(api_base_v or ""))
+            if not models:
+                if prov == "gemini":
+                    offline = _gemini_offline_models()
+                    _why = f" — {str(err or '')[:60]}" if err else ""
+                    _merged = _merge_models(model_v, offline)
+                    return gr.update(
+                        value=_models_join(_merged),
+                        label=(f"مدل (ها) — اتصال برقرار نشد{_why}؛ فهرستِ "
+                               f"آفلاینِ برنامه به مدل‌هایِ موجودِ شما "
+                               f"اضافه شد (مدل‌های شما اول‌اند)"))
+                raise gr.Error(err or "مدلی پیدا نشد — کلید/لینک را با «تست کلیدها / لینک» چک کنید.")
+
+            _probe_note = ""
+            if prov == "gemini":
+                _pm = None
+                try:
+                    from manga import gemini_style_probe_many as _pm
+                except Exception:
+                    _pm = None
+                if _pm is not None:
+                    try:
+                        _good, _res = _pm(models, str(api_keys_v or ""))
+                    except Exception:
+                        _good, _res = [], {}
+                    if _good:
+                        _n_all = len(models)
+                        _bk = [m for m, r in (_res or {}).items()
+                               if (r or {}).get("verdict") == "bookish"]
+                        _er = [m for m, r in (_res or {}).items()
+                               if (r or {}).get("verdict") == "error"]
+                        models = _good
+                        _probe_note = (f" — سنجشِ زنده: {len(_good)} مدلِ سالم "
+                                       f"(محاوره‌ای ✓) از {_n_all}")
+                        if _bk or _er:
+                            _probe_note += (f"؛ حذف: {len(_bk)} کتابی، "
+                                           f"{len(_er)} بی‌پاسخ (پولی/سهمیه)")
+                    elif _res:
+                        _n_err = sum(1 for r in (_res or {}).values()
+                                     if (r or {}).get("verdict") == "error")
+                        _n_run = len(_res)
+                        if _n_err >= _n_run and _n_run:
+                            _probe_note = (" — سنجشِ زندهٔ سبک در همین لحظه "
+                                           "جواب نداد (شبکه/سهمیه)؛ فهرستِ خام")
+                        else:
+                            offline = _gemini_offline_models()
+                            _merged = _merge_models(model_v, offline)
+                            return gr.update(
+                                value=_models_join(_merged),
+                                label=(f"مدل (ها) — هیچ مدلی جوابِ سالمِ محاوره‌ای "
+                                       f"نداد؛ فهرستِ آفلاینِ برنامه به "
+                                       f"مدل‌هایِ موجودِ شما اضافه شد"))
+            _merged = _merge_models(model_v, models)
+            _kept = len(_merged) - len([m for m in models if m in _merged])
+            return gr.update(
+                value=_models_join(_merged),
+                label=(f"مدل (ها) — {len(models)} مدلِ زنده پیدا شد{_probe_note}؛ "
+                       f"مدل‌هایِ خودتان اول ماندند"
+                       + (f" (+{_kept})" if _kept else "")
+                       + " (چند مدل = فال‌بکِ خودکار)"))
+
+        try:
+            model_ref_btn.click(
+                _refresh_model_list,
+                inputs=[provider, api_keys, api_base, model],
+                outputs=[model],
+                api_name="refresh_models", show_progress="full")
+        except Exception:
+            pass
+
+        def _cm_pack(models, prov_cur=None):
+            models = list(models or [])
+            save_custom_models(models)
+            _ch = _ai_choices(models)
+            _cur = str(prov_cur if prov_cur is not None else "").strip()
+            _val = _cur if _cur in _ch else ("auto" if "auto" in _ch
+                                             else "gemini")
+            return (models,
+                    json.dumps(models, ensure_ascii=False),
+                    gr.update(choices=_ch, value=_val),
+                    gr.update(visible=_val in _cm_names(models)))
+
+        def _cm_add_box(raw, models, prov_cur):
+            try:
+                it = json.loads(raw) if raw else {}
+            except Exception:
+                it = {}
+            name = str((it or {}).get("name") or "").strip() \
+                if isinstance(it, dict) else ""
+            if not name:
+                return (*_cm_pack(models, prov_cur), gr.update())
+            entry = {"name": name,
+                     "api_base": str(it.get("api_base") or "").strip(),
+                     "api_key": str(it.get("api_key") or "").strip(),
+                     "model": _model_str(it.get("model"))}
+            models = [m for m in (models or [])
+                      if str(m.get("name") or "") != name]
+            models.append(entry)
+            _link = entry["api_base"] or "Gemini رسمی (بدونِ دامنهٔ سفارشی)"
+            _mdl = f" — مدلِ هوش: {entry['model']}" if entry["model"] else ""
+            return (*_cm_pack(models, name),
+                    gr.update(value=(f"✅ مدلِ «{name}» ذخیره شد — لینک: {_link}"
+                                     f"{_mdl}"
+                                     + (" (روی دیسک)" if not _web_host()
+                                        else " (در مرورگرِ شما)")),
+                              visible=True))
+
+        def _cm_del_selected(prov, models):
+            nm = str(prov or "").strip()
+            models = [m for m in (models or [])
+                      if str(m.get("name") or "") != nm] if nm \
+                else list(models or [])
+            return _cm_pack(models, None)
+
+        def _cm_restore(raw, models, prov_cur, prov_want=""):
+            try:
+                data = json.loads(raw) if raw else []
+            except Exception:
+                data = []
+            if not isinstance(data, list) or not data:
+                want0 = str(prov_want or "").strip()
+                if want0 and want0 in _cm_names(models):
+                    return _cm_pack(models, want0)
+                return _cm_pack(models, prov_cur)
+            merged = list(models or [])
+            for it in data:
+                if not isinstance(it, dict):
+                    continue
+                name = str(it.get("name") or "").strip()
+                if not name or any(str(m.get("name") or "") == name
+                                   for m in merged):
+                    continue
+                merged.append({"name": name,
+                               "api_base": str(it.get("api_base") or ""),
+                               "api_key": str(it.get("api_key") or ""),
+                               "model": _model_str(it.get("model"))})
+            want0 = str(prov_want or "").strip()
+            if want0 and want0 in _cm_names(merged):
+                return _cm_pack(merged, want0)
+            return _cm_pack(merged, prov_cur)
+
+        _cm_add_js = """
+(prov) => {
+  try {
+    const gv = (id) => {
+      try {
+        const root = document.getElementById(id);
+        if (!root) return "";
+        const el = root.querySelector("input, textarea") || root;
+        return String((el.value || "")).trim();
+      } catch (e) { return ""; }
+    };
+    const onCustom = String(prov || "").trim() === "custom";
+    const base = onCustom ? gv("manga_api_base") : "";
+    const key = gv("manga_api_keys");
+    const mdl = gv("manga_model");
+    if (!base && !mdl && !key) {
+      try { alert("اول «مدل» و «کلیدهای API» را پر کنید، بعد «+ افزودن به لیست مدل‌ها» را بزنید."); } catch (e) {}
+      return [];
+    }
+    let nm = "";
+    try { nm = String(window.prompt("نامِ این مدل در لیست (خالی = نامِ خودِ مدل):", mdl) || "").trim(); } catch (e) { nm = ""; }
+    if (!nm) nm = mdl;
+    if (!nm) {
+      try { alert("نامِ مدل خالی ماند — اول فیلدِ «مدل» را پر کن یا یک نام بنویس."); } catch (e) {}
+      return [];
+    }
+    let list = [];
+    try { list = JSON.parse(localStorage.getItem("manga_custom_models") || "[]") || []; } catch (e) { list = []; }
+    if (!Array.isArray(list)) list = [];
+    list = list.filter((m) => m && m.name !== nm);
+    list.push({ name: nm, api_base: base, api_key: key, model: mdl });
+    try { localStorage.setItem("manga_custom_models", JSON.stringify(list)); } catch (e) {}
+    try {
+      const box = document.getElementById("manga_cm_add_box");
+      const el = box ? (box.querySelector("textarea") || box.querySelector("input") || box) : null;
+      if (el) {
+        const s = JSON.stringify({ name: nm, api_base: base, api_key: key, model: mdl });
+        const proto = el.tagName === "TEXTAREA"
+          ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+        const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+        if (desc && desc.set) desc.set.call(el, s); else el.value = s;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    } catch (e) {}
+  } catch (e) {}
+  return [];
+}
+"""
+
+        try:
+            add_model_btn.click(
+                fn=None, inputs=[provider], outputs=None, js=_cm_add_js)
+        except Exception:
+            pass
+        try:
+            cm_add_box.change(
+                _cm_add_box,
+                inputs=[cm_add_box, custom_models_state, provider],
+                outputs=[custom_models_state, cm_json_box, provider,
+                         cm_del_btn, backup_status],
+                api_name="cm_add")
+        except Exception:
+            pass
+        try:
+            cm_del_btn.click(
+                _cm_del_selected,
+                inputs=[provider, custom_models_state],
+                outputs=[custom_models_state, cm_json_box, provider,
+                         cm_del_btn],
+                api_name="cm_del_sel")
+        except Exception:
+            pass
+        try:
+            cm_edit_btn.click(
+                _cm_edit_start,
+                inputs=[provider, custom_models_state],
+                outputs=[api_base, api_row, api_keys, model,
+                         add_model_btn, cm_edit_btn, cm_save_btn,
+                         cm_hint_md, model_ref_btn],
+                api_name="cm_edit", show_progress="hidden")
+        except Exception:
+            pass
+        try:
+            cm_save_btn.click(
+                _cm_save_edits,
+                inputs=[provider, custom_models_state, api_base, api_keys,
+                        model],
+                outputs=[custom_models_state, cm_json_box, provider,
+                         cm_del_btn, cm_info_md, cm_save_btn, cm_edit_btn,
+                         api_base, api_row, api_keys, model,
+                         add_model_btn, cm_hint_md, backup_status,
+                         model_ref_btn],
+                api_name="cm_save_edits", show_progress="hidden")
+        except Exception:
+            pass
+        try:
+            cm_json_box.change(
+                fn=None, inputs=[cm_json_box], outputs=[],
+                js="""(js) => {
+  try {
+    if (js && js.trim().charAt(0) === '[')
+      localStorage.setItem('manga_custom_models', js);
+  } catch (e) {}
+  try {
+    let list = [];
+    try { list = JSON.parse(js || '[]') || []; } catch (e) { list = []; }
+    if (!Array.isArray(list)) list = [];
+    const names = list.map((m) => String((m && m.name) || '').trim())
+                      .filter(Boolean);
+    const inp = document.querySelector('#manga_provider_row input, #manga_provider_row select');
+    if (inp) {
+      const cur = String(inp.value || '').trim();
+      const valid = ['auto', 'gemini', 'custom'].concat(names);
+      if (cur && valid.indexOf(cur) < 0) {
+        const fb = names.length ? 'auto' : 'gemini';
+        try {
+          inp.focus();
+          const d = Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype, 'value');
+          if (d && d.set) d.set.call(inp, fb); else inp.value = fb;
+          inp.dispatchEvent(new Event('input', {bubbles: true}));
+          inp.dispatchEvent(new KeyboardEvent('keydown',
+            {key: 'Enter', bubbles: true}));
+          inp.dispatchEvent(new Event('change', {bubbles: true}));
+          inp.blur();
+        } catch (e2) {}
+      }
+    }
+  } catch (e) {}
+  return [];
+}""")
+            cm_restore_box.change(
+                _cm_restore,
+                inputs=[cm_restore_box, custom_models_state, provider,
+                        cm_prov_want],
+                outputs=[custom_models_state, cm_json_box, provider,
+                         cm_del_btn],
+                api_name="cm_restore")
+        except Exception:
+            pass
+
+        def _cm_remote_flag(v):
+            try:
+                if str(v or "").strip() == "1" and not _remote_browser_seen():
+                    _mark_remote_browser()
+                    print("[🛡] مرورگرِ بیرونی شناسایی شد — کلیدها فقط در "
+                          "مرورگرِ خودِ تو (localStorage) میمانند و رویِ "
+                          "سرور ذخیره نمیشوند.")
+                    try:
+                        purge_web_secrets(log=print)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            return gr.update()
+
+        try:
+            cm_remote_flag.change(
+                _cm_remote_flag, inputs=[cm_remote_flag],
+                outputs=[cm_remote_flag], api_name="remote_flag")
+        except Exception:
+            pass
+
+        _BACKUP_FIELDS = [
+            ("provider", provider), ("api_base", api_base),
+            ("api_keys", api_keys), ("model", model),
+            ("ocr_lang", ocr_lang), ("out_fmt", out_fmt),
+            ("quality", quality), ("workers", workers),
+            ("bubbles", bubbles), ("timeout", timeout),
+            ("batchw", batchw), ("maxre", maxre),
+            ("reqdelay", reqdelay), ("temp", temp), ("top_p", top_p), ("readord", readord),
+            ("clean_method", clean_method), ("two_pass", two_pass),
+            ("fake_test", fake_test), ("clean_only", clean_only),
+            ("web_debug", web_debug), ("prompt_mode", prompt_mode),
+            ("prompt_body", prompt_preview_body),
+            ("deep_thinking", deep_thinking),
+            ("safety_settings", safety_settings),
+            ("max_tokens", max_tokens),
+            ("max_tokens_custom", max_tokens_custom),
+        ]
+
+        def _do_backup(*args):
+            try:
+                import datetime as _dt
+                n = len(_BACKUP_FIELDS)
+                settings = {}
+                for (k, _), v in zip(_BACKUP_FIELDS, args[:n]):
+                    if k == "ocr_lang":
+                        v = _ocr_lang_norm(v)
+                    settings[k] = (v if isinstance(v, (int, float, bool))
+                                   else str(v or ""))
+                if "model" in settings:
+                    settings["model"] = _model_str(settings.get("model"))
+                models = list(args[n] or [])
+                payload = {
+                    "_type": "manga_autotranslate_backup",
+                    "app_ver": APP_VER,
+                    "exported_at": _dt.datetime.now().isoformat(timespec="seconds"),
+                    "custom_models": models,
+                    "settings": settings,
+                }
+                payload["_dl"] = time.time_ns()
+                if _web_host():
+                    return (gr.update(visible=False),
+                            gr.update(value=("✅ پشتیبان ساخته شد و دانلودش فقط در "
+                                             "همین مرورگر شروع شد: "
+                                             f"{len(models)} مدل + "
+                                             f"{len(settings)} تنظیم.\n"
+                                             "🛡 روی میزبانِ اشتراکی هیچ فایلی "
+                                             "ذخیره نمیشود و لینکِ این بکاپ "
+                                             "در مرورگرِ دیگری کار نمیکند."),
+                                      visible=True),
+                            json.dumps(payload, ensure_ascii=False, indent=2))
+                ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+                path = os.path.join(WORK_DIR, f"manga_backup_{ts}.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                return (gr.update(value=path, visible=True),
+                        gr.update(value=f"✅ پشتیبان ساخته شد و دانلودِ خودکارش "
+                                        f"شروع شد: {len(models)} مدل + "
+                                        f"{len(settings)} تنظیم."
+                                        f"\n(اگر مرورگرتان دانلود را بلاک کرد، "
+                                        f"از کارتِ «فایلِ پشتیبان» همین‌جا "
+                                        f"دستیش کنید.)",
+                                  visible=True),
+                        "")
+            except Exception as e:
+                return (gr.update(),
+                        gr.update(value=f"❌ پشتیبان ناموفق: {e}", visible=True),
+                        "")
+
+        def _do_import(file_info, models_cur, prov_cur, bank_cur):
+            n = len(_BACKUP_FIELDS)
+            ups = [gr.update()] * n
+            bank_up = gr.update()
+            try:
+                path = (file_info or "").strip() if isinstance(file_info, str) \
+                    else (file_info.get("name") if isinstance(file_info, dict) else "")
+                if isinstance(file_info, str):
+                    path = file_info
+                elif isinstance(file_info, dict):
+                    path = file_info.get("name") or ""
+                if not path or not os.path.isfile(path):
+                    return (*ups, gr.update(), gr.update(), gr.update(),
+                            gr.update(), bank_up,
+                            gr.update(value="❌ فایل پشتیبان انتخاب نشده.",
+                                      visible=True))
+                with open(path, encoding="utf-8") as f:
+                    payload = json.load(f)
+                if not isinstance(payload, dict) \
+                        or payload.get("_type") != "manga_autotranslate_backup":
+                    return (*ups, gr.update(), gr.update(), gr.update(),
+                            gr.update(), bank_up,
+                            gr.update(value="❌ این فایلِ پشتیبانِ این اپ نیست.",
+                                      visible=True))
+                st = payload.get("settings") or {}
+                for i, (k, _comp) in enumerate(_BACKUP_FIELDS):
+                    if k in st and st[k] is not None:
+                        ups[i] = gr.update(value=st[k])
+                merged = []
+                for it in (payload.get("custom_models") or []):
+                    if isinstance(it, dict) and str(it.get("name") or "").strip():
+                        merged.append({
+                            "name": str(it.get("name") or "").strip(),
+                            "api_base": str(it.get("api_base") or "").strip(),
+                            "api_key": str(it.get("api_key") or "").strip(),
+                            "model": str(it.get("model") or "").strip(),
+                        })
+                save_custom_models(merged)
+                _ch = _ai_choices(merged)
+                _imp = str(st.get("provider") or "").strip()
+                _old = str(prov_cur or "").strip()
+                _newv = _imp if _imp in _ch else (
+                    _old if _old in _ch
+                    else ("auto" if "auto" in _ch else "gemini"))
+                try:
+                    _bank = dict(bank_cur or {}) if isinstance(bank_cur, dict) else {}
+                except Exception:
+                    _bank = {}
+                _bank["_last"] = _newv
+                if _newv in ("gemini", "custom"):
+                    _bank[_newv] = {"base": str(st.get("api_base") or ""),
+                                    "key": str(st.get("api_keys") or ""),
+                                    "model": _model_str(st.get("model"))}
+                bank_up = _bank
+                return (*ups, merged,
+                        json.dumps(merged, ensure_ascii=False),
+                        gr.update(choices=_ch, value=_newv),
+                        gr.update(visible=_newv in _cm_names(merged)),
+                        bank_up,
+                        gr.update(value=f"✅ بازیابیِ کامل شد: {len(merged)} مدل + "
+                                        f"{len(st)} تنظیم (از فایلِ بکاپ).",
+                                  visible=True))
+            except Exception as e:
+                return (*ups, gr.update(), gr.update(), gr.update(),
+                        gr.update(), bank_up,
+                        gr.update(value=f"❌ بازیابی ناموفق: {e}", visible=True))
+
+        try:
+            _backup_inputs = [c for _, c in _BACKUP_FIELDS] + [custom_models_state]
+            _BK_BLOB_JS = """(v) => {
+  try {
+    if (!v || typeof v !== "string" || !v.trim()
+        || v.trim().charAt(0) !== '{') return [];
+    let name = "manga_backup.json";
+    try {
+      const j = JSON.parse(v);
+      const t = String(j.exported_at || "").replace(/[^0-9]/g, "");
+      if (t.length >= 14)
+        name = "manga_backup_" + t.slice(0, 8) + "_" + t.slice(8, 14) + ".json";
+    } catch (e) {}
+    const blob = new Blob([v], {type: "application/json"});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () {
+      try { URL.revokeObjectURL(url); } catch (e) {}
+    }, 5000);
+  } catch (e) {}
+  return [];
+}"""
+            backup_btn.click(
+                _do_backup, inputs=_backup_inputs,
+                outputs=[backup_out, backup_status, backup_json],
+                api_name="backup_settings")
+            backup_json.change(
+                fn=None, inputs=[backup_json], outputs=[],
+                js=_BK_BLOB_JS)
+            backup_out.change(
+                fn=None, inputs=[backup_out], outputs=[],
+                js="""(v) => {
+  try {
+    let url = null, name = "manga_backup.json";
+    if (v && typeof v === "object") {
+      url = v.url || null;
+      name = v.orig_name || name;
+    } else if (typeof v === "string" && v) {
+      url = v;
+    }
+    if (url) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name || "manga_backup.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+  } catch (e) {}
+  return [];
+}""",
+            )
+            import_file.upload(
+                _do_import,
+                inputs=[import_file, custom_models_state, provider,
+                        fields_bank],
+                outputs=[c for _, c in _BACKUP_FIELDS]
+                        + [custom_models_state, cm_json_box, provider,
+                           cm_del_btn, fields_bank, backup_status],
+                api_name="import_settings")
+        except Exception:
+            pass
+
+        def _prompt_preview_update(mode_v, prov_v, mdl_v):
+            try:
+                return gr.update(value=resolve_prompt_preview(mode_v, prov_v, mdl_v, None))
+            except Exception as e:
+                return gr.update(value=f"خطا در پیش‌نمایش پرامپت: {e}")
+        try:
+            _pp_inputs = [prompt_mode, provider, model]
+            for _pp_comp in (prompt_mode, provider, model):
+                _pp_comp.change(
+                    _prompt_preview_update, inputs=_pp_inputs,
+                    outputs=[prompt_preview_body],
+                    api_name=f"prompt_preview_{id(_pp_comp)}",
+                )
+        except Exception:
+            pass
+
+        _click_kw = dict(
+            inputs=[session_id, sid_box, inp_path, inp_upload, provider, api_keys, model,
+                    ocr_lang,
+                    out_fmt, quality,
+                    workers, bubbles, timeout,
+                    batchw, maxre, reqdelay, temp, top_p, readord,
+                    clean_method, device, two_pass,
+                    fake_test, clean_only, web_debug, prompt_mode, prompt_preview_body,
+                    api_base,
+                    aistudio_active,
+                    deep_thinking, safety_settings, max_tokens, max_tokens_custom,
+                    custom_models_state,
+                    glossary_text, story_brief,
+                ],
+            outputs=[session_id, sid_box, run_btn, log_box, dl_btn, btn_view, result_group, viewer_html, html_state,
+                     dl_btn_debug, btn_view_debug, debug_row, html_debug_state,
+                     ask_group],
+            concurrency_limit=8,
+        )
+        _hide_test_js = """
+            () => {
+                setTimeout(() => {
+                    const el = document.getElementById('manga_test_key_out');
+                    if (el) {
+                        el.style.display = 'none';
+                    }
+                }, 60000);
+            }
+            """
+        _unhide_test_js = """
+            () => {
+                try {
+                    const el = document.getElementById('manga_test_key_out');
+                    if (el) el.style.display = '';
+                } catch (e) {}
+                return [];
+            }
+            """
+        try:
+            test_key_btn.click(fn=None, inputs=None, outputs=None,
+                               js=_unhide_test_js)
+        except Exception:
+            pass
+        try:
+            _test_evt = test_key_btn.click(
+                _do_test_key,
+                inputs=[provider, api_keys, model, api_base,
+                        custom_models_state, aistudio_active],
+                outputs=[test_key_out],
+            )
+            try:
+                _test_evt.then(fn=None, inputs=None, outputs=None, js=_hide_test_js)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            _ev = None
+            try:
+                _ev = run_btn.click(run_translation,
+                                       show_progress="hidden", **_click_kw)
+            except TypeError:
+                try:
+                    run_btn.click(run_translation,
+                                  show_progress=False,
+                                  **_click_kw)
+                except TypeError:
+                    run_btn.click(run_translation, **_click_kw)
+        except Exception:
+            pass
+
+        def _ask_wrap(_mode):
+            def _w(*_a):
+                try:
+                    _sid_a = ""
+                    if len(_a) >= 2:
+                        _sid_a = (str(_a[0] or "").strip()
+                                  or str(_a[1] or "").strip())
+                    if _sid_a:
+                        try:
+                            _sid_a = _find_active_sid(_sid_a) or _sid_a
+                        except Exception:
+                            pass
+                        _ASK_ANSWER[_sid_a] = _mode
+                except Exception:
+                    pass
+                return run_translation(*_a)
+            return _w
+
+        try:
+            ask_continue_btn.click(_ask_wrap("continue"), **_click_kw)
+        except Exception:
+            pass
+        try:
+            ask_fresh_btn.click(_ask_wrap("fresh"), **_click_kw)
+        except Exception:
+            pass
+        try:
+            ask_cancel_btn.click(lambda: gr.update(visible=False),
+                                 inputs=None, outputs=[ask_group])
+        except Exception:
+            pass
+
+        _save_inputs = [
+            session_id, sid_box, inp_path, provider, api_keys, model, out_fmt, quality,
+            workers, bubbles, timeout, batchw, maxre, reqdelay, temp, top_p, readord,
+            clean_method, device, two_pass, fake_test, clean_only,
+            deep_thinking, safety_settings, max_tokens, max_tokens_custom,
+            glossary_text, story_brief,
+        ]
+
+        try:
+            run_btn.click(fn=None, inputs=_save_inputs, outputs=[], js=save_form_js)
+        except Exception:
+            pass
+        try:
+            
+            run_btn.click(
+                fn=None,
+                inputs=[session_id, sid_box, run_btn, log_box],
+                outputs=[],
+                js=save_job_js,
+            )
+        except Exception:
+            pass
+        try:
+            sid_box.change(fn=None, inputs=[session_id, sid_box], outputs=[], js=save_sid_js)
+        except Exception:
+            pass
+
+        for _comp in (api_keys, provider, model, out_fmt, inp_path, glossary_text):
+            try:
+                _comp.change(fn=None, inputs=_save_inputs, outputs=[], js=save_form_js)
+            except Exception:
+                try:
+                    _comp.blur(fn=None, inputs=_save_inputs, outputs=[], js=save_form_js)
+                except Exception:
+                    pass
+        for _comp in (quality, workers, bubbles, timeout, batchw, maxre, reqdelay, temp, top_p, readord,
+                      clean_method, device, two_pass, fake_test, clean_only,
+                      deep_thinking, safety_settings, max_tokens, max_tokens_custom,
+                      story_brief):
+            try:
+                _comp.change(fn=None, inputs=_save_inputs, outputs=[], js=save_form_js)
+            except Exception:
+                pass
+
+        def _apply_browser_restore(raw_json, models_now=None):
+            data = {}
+            if raw_json:
+                try:
+                    data = json.loads(raw_json) if isinstance(raw_json, str) else {}
+                except Exception:
+                    data = {}
+
+            preferred = (data.get("sid") or "").strip()
+            
+            if preferred:
+                sid = _find_active_sid(preferred) or preferred
+            else:
+                sid = ""
+            if not sid:
+                _ks = str(data.get("keys") or "").strip()
+                if _ks:
+                    _outs = [gr.update()] * 35
+                    _outs[11] = gr.update(value=_ks)
+                    return tuple(_outs)
+                return (gr.update(),) * 35
+            job = _get_job(sid)
+            meta = _load_job_meta(sid) if sid else {}
+
+            client_log = (data.get("_jobLog") or "").strip()
+            client_running = bool(data.get("_jobRunning"))
+
+            with job["lock"]:
+                mem_log = job.get("log") or ""
+                meta_log = meta.get("log") or ""
+                default_log = "— لاگ بعد از شروع ترجمه اینجا می‌آید —"
+                still_running = _job_running(job) or client_running
+
+                if still_running:
+                    if (not mem_log or mem_log.startswith("—")) and meta_log:
+                        job["log"] = meta_log
+                else:
+                    if not (job.get("result_visible")
+                            or job.get("download_path")
+                            or meta.get("result_visible")
+                            or meta.get("download_path")):
+                        job["log"] = ""
+                        job["buf"] = []
+
+                if meta.get("download_path") and not job.get("download_path"):
+                    job["download_path"] = meta.get("download_path")
+                if meta.get("result_visible"):
+                    job["result_visible"] = True
+                if meta.get("html_state") and not job.get("html_state"):
+                    job["html_state"] = meta.get("html_state")
+                if meta.get("reader_path") and not job.get("reader_path"):
+                    job["reader_path"] = meta.get("reader_path")
+                if meta.get("out_v") and not job.get("out_v"):
+                    job["out_v"] = meta.get("out_v")
+                log = job.get("log") or default_log
+                vis = bool(job.get("result_visible")
+                           or job.get("download_path"))
+                dl = job.get("download_path")
+                html = job.get("html_state") or ""
+            
+            if still_running:
+                btn = "⏹  متوقف ترجمه"
+            else:
+                btn = "🚀  شروع ترجمه"
+
+            def u_str(key):
+                if key not in data:
+                    return gr.update()
+                v = data.get(key)
+                if v is None:
+                    return gr.update()
+                if key == "model":
+                    _ms = _model_str(v)
+                    return gr.update(value=_ms) if _ms else gr.update()
+                s = str(v).strip()
+                if s.lower() in ("null", "undefined"):
+                    return gr.update()
+                return gr.update(value=s)
+
+            def u_prov(models_now):
+                v = str(data.get("prov") or "").strip()
+                if not v or v.lower() in ("null", "undefined"):
+                    return gr.update()
+                try:
+                    _ch = _ai_choices([m for m in (models_now or [])
+                                       if isinstance(m, dict)
+                                       and str(m.get("name") or "").strip()]
+                                      )
+                except Exception:
+                    _ch = ["auto", "gemini", "custom"]
+                if v not in _ch:
+                    return gr.update()
+                return gr.update(value=v)
+
+            def u_num(key):
+                if key not in data:
+                    return gr.update()
+                v = data.get(key)
+                if v is None or v == "":
+                    return gr.update()
+                try:
+                    return gr.update(value=float(v))
+                except Exception:
+                    return gr.update()
+
+            def u_bool(key, default=None):
+                if key not in data:
+                    return gr.update()
+                v = data.get(key)
+                if v is None:
+                    return gr.update()
+                return gr.update(value=bool(v))
+
+            def u_cleanm():
+                if "cleanm" in data:
+                    v = str(data.get("cleanm") or "").strip()
+                    if v in ("lama-manga", "lama-big", "opencv"):
+                        return gr.update(value=v)
+                    if v:
+                        return gr.update(value="lama-manga")
+                    return gr.update()
+                if data.get("cpu"):
+                    return gr.update(value="opencv")
+                if data.get("lama"):
+                    return gr.update(value="lama-big")
+                return gr.update(value="lama-manga")
+
+            def u_dev():
+                v = str(data.get("device") or "").strip().lower()
+                if v not in ("auto", "cpu", "gpu"):
+                    v = "auto"
+                return gr.update(value=v)
+
+            _MT_OK = ("auto", "8192", "16384", "32768", "65536", "custom")
+
+            def u_max_tokens():
+                v = str(data.get("max_tokens") or "").strip().lower()
+                if v not in _MT_OK:
+                    v = "auto"
+                return gr.update(value=v)
+
+            def u_max_tokens_custom():
+                v = str(data.get("max_tokens") or "auto").strip().lower()
+                if v not in _MT_OK:
+                    v = "auto"
+                if "max_tokens_custom" not in data:
+                    return gr.update(visible=(v == "custom"))
+                try:
+                    n = int(float(data.get("max_tokens_custom") or 4096))
+                except Exception:
+                    n = 4096
+                return gr.update(value=n, visible=(v == "custom"))
+
+            return (
+                sid,
+                gr.update(value=sid),
+                gr.update(value=btn),
+                gr.update(value=log),
+                gr.update(value=dl, label=_dl_label(dl), visible=vis) if vis else gr.update(),
+                gr.update(visible=False),
+                gr.update(visible=vis),
+                gr.update(visible=False),
+                html if vis else gr.update(),
+                u_str("inp"),
+                u_prov(models_now),
+                u_str("keys"),
+                u_str("model"),
+                u_str("fmt"),
+                u_num("qual"),
+                u_num("workers"),
+                u_num("bubbles"),
+                u_num("timeout"),
+                u_num("batchw"),
+                u_num("maxre"),
+                u_num("reqdelay"),
+                u_num("temp"),
+                u_num("top_p"),
+                u_str("readord"),
+                u_cleanm(),
+                u_dev(),
+                u_bool("twopass"),
+                u_bool("fake_test"),
+                u_bool("clean_only"),
+                u_bool("deep_thinking"),
+                u_bool("safety_settings"),
+                u_max_tokens(),
+                u_max_tokens_custom(),
+                u_str("glossary_text"),
+                u_bool("story_brief"),
+            )
+
+        _restore_outputs = [
+            session_id, sid_box, run_btn, log_box, dl_btn, btn_view, result_group, viewer_html, html_state,
+            inp_path, provider, api_keys, model, out_fmt, quality,
+            workers, bubbles, timeout, batchw, maxre, reqdelay, temp, top_p, readord,
+            clean_method, device, two_pass, fake_test, clean_only,
+            deep_thinking, safety_settings, max_tokens, max_tokens_custom,
+            glossary_text, story_brief,
+        ]
+
+        hidden_restore_tb = gr.Textbox(visible=False, elem_id="manga_hidden_restore", container=False)
+        try:
+            demo.load(
+                fn=None,
+                inputs=None,
+                outputs=[hidden_restore_tb],
+                js=load_form_js,
+            )
+        except Exception:
+            pass
+        try:
+            hidden_restore_tb.change(
+                _apply_browser_restore,
+                inputs=[hidden_restore_tb, custom_models_state],
+                outputs=_restore_outputs,
+            )
+        except Exception:
+            pass
+
+        try:
+            demo.load(None, None, None, js=client_restore_js)
+        except Exception:
+            try:
+                demo.load(fn=None, inputs=None, outputs=None, js=client_restore_js)
+            except Exception:
+                pass
+        try:
+            demo.load(None, None, None, js=_AIS_ACCOUNTS_JS)
+        except Exception:
+            try:
+                demo.load(fn=None, inputs=None, outputs=None, js=_AIS_ACCOUNTS_JS)
+            except Exception:
+                pass
+        try:
+            demo.load(None, None, None, js=_REFRESH_FAB_JS)
+        except Exception:
+            pass
+
+        try:
+            def _on_load_fallback(sid, sid_box_v):
+                preferred = (sid or sid_box_v or "").strip()
+                if not preferred:
+                    return (gr.update(),) * 13
+                sid = _find_active_sid(preferred) or preferred
+                job = _get_job(sid)
+                meta = _load_job_meta(sid)
+                with job["lock"]:
+                    still_running = _job_running(job)
+                    mem_log = job.get("log") or ""
+                    meta_log = meta.get("log") or ""
+                    if still_running:
+                        if (not mem_log or mem_log.startswith("—")) and meta_log:
+                            job["log"] = meta_log
+                    elif not (job.get("result_visible")
+                              or job.get("download_path")
+                              or meta.get("result_visible")
+                              or meta.get("download_path")):
+                        job["log"] = ""
+                        job["buf"] = []
+                    if still_running and meta.get("download_path"):
+                        job["download_path"] = meta.get("download_path")
+                    if still_running and meta.get("download_debug"):
+                        job["download_debug"] = meta.get("download_debug")
+                    if meta.get("result_visible"):
+                        job["result_visible"] = True
+                    if meta.get("reader_path"):
+                        job["reader_path"] = meta.get("reader_path")
+                    if meta.get("reader_debug_path"):
+                        job["reader_debug_path"] = meta.get("reader_debug_path")
+                    log = job.get("log") or ""
+                    vis = bool(job.get("result_visible")
+                               or job.get("download_path"))
+                    dl = job.get("download_path")
+                    dl_dbg = job.get("download_debug")
+                    has_dbg = bool(dl_dbg or job.get("reader_debug_path") or meta.get("has_debug"))
+                    want_dbg = bool(job.get("want_debug") or meta.get("want_debug") or has_dbg)
+                    show_dbg = bool(want_dbg and (vis or still_running))
+                    html = job.get("html_state") or ""
+                if not log or log.startswith("—"):
+                    return (sid, gr.update(value=sid)) + (gr.update(),) * 11
+                btn = "⏹  متوقف ترجمه" if still_running else "🚀  شروع ترجمه"
+                _dbg_sz = ""
+                try:
+                    if dl_dbg and os.path.isfile(dl_dbg):
+                        _dbg_sz = f" ({human_size(os.path.getsize(dl_dbg))})"
+                except Exception:
+                    pass
+                return (
+                    sid,
+                    gr.update(value=sid),
+                    gr.update(value=btn),
+                    gr.update(value=log),
+                    gr.update(value=dl, label=_dl_label(dl), visible=vis) if vis else gr.update(),
+                    gr.update(visible=False),
+                    gr.update(visible=vis),
+                    gr.update(visible=False),
+                    html if vis else gr.update(),
+                    gr.update(value=dl_dbg,
+                              label=str(TX("app.download_debug", "⬇ دانلود دیباگ")) + _dbg_sz,
+                              visible=bool(show_dbg and dl_dbg and vis)),
+                    gr.update(visible=False),
+                    gr.update(visible=bool(show_dbg and dl_dbg and vis)),
+                    gr.update(),
+                )
+
+            demo.load(
+                _on_load_fallback,
+                inputs=[session_id, sid_box],
+                outputs=[session_id, sid_box, run_btn, log_box, dl_btn, btn_view, result_group, viewer_html, html_state,
+                     dl_btn_debug, btn_view_debug, debug_row, html_debug_state],
+            )
+        except Exception:
+            pass
+
+        def _poll_job_status(sid, sid_box_v, run_btn_v="", log_box_v=""):
+            preferred = (sid or sid_box_v or "").strip()
+            sid = _find_active_sid(preferred) or preferred
+            empty = (gr.update(),) * 15
+            if not sid:
+                return empty
+            try:
+                _web_touch(sid)
+            except Exception:
+                pass
+            job = _get_job(sid)
+            meta = {}
+            try:
+                with job["lock"]:
+                    _need_meta = ((not _job_running(job))
+                                  and not job.get("_meta_restored"))
+                if _need_meta:
+                    meta = _load_job_meta(sid)
+                    with job["lock"]:
+                        job["_meta_restored"] = True
+            except Exception:
+                meta = {}
+            with job["lock"]:
+                mem_log = job.get("log") or ""
+                meta_log = meta.get("log") or ""
+                if meta_log and not mem_log:
+                    job["log"] = meta_log
+                if meta.get("result_visible") and not job.get("result_visible"):
+                    job["result_visible"] = True
+                if meta.get("download_path") and not job.get("download_path"):
+                    job["download_path"] = meta.get("download_path")
+                if meta.get("download_debug") and not job.get("download_debug"):
+                    job["download_debug"] = meta.get("download_debug")
+                if meta.get("reader_path") and not job.get("reader_path"):
+                    job["reader_path"] = meta.get("reader_path")
+                if meta.get("reader_debug_path") and not job.get("reader_debug_path"):
+                    job["reader_debug_path"] = meta.get("reader_debug_path")
+                
+                running = _job_running(job)
+                log = job.get("log") or ""
+                _last_pushed = job.get("_last_poll_log")
+                _force_log = bool(job.get("_log_force_push"))
+                if _force_log:
+                    job["_log_force_push"] = False
+                _cl = str(log_box_v or "")
+                _stale_client = (len(_cl) < len(log)
+                                 and _cl[:400] == log[:400])
+                log_changed = bool(log) and (
+                    log != _last_pushed or _force_log or _stale_client)
+                if log_changed:
+                    job["_last_poll_log"] = log
+                vis = bool(job.get("result_visible")
+                           or job.get("download_path"))
+                live_cnt = 0
+                try:
+                    _ld = job.get("live_dir")
+                    if _ld and os.path.isdir(_ld):
+                        live_cnt = sum(
+                            1 for f in os.listdir(_ld)
+                            if f.lower().endswith(".jpg") and f.startswith("live_"))
+                except Exception:
+                    pass
+                dl = job.get("download_path")
+                dl_dbg = job.get("download_debug")
+                has_dbg = bool(dl_dbg or job.get("reader_debug_path") or meta.get("has_debug"))
+                want_dbg = bool(job.get("want_debug") or meta.get("want_debug") or has_dbg)
+            default_log = "— لاگ بعد از شروع ترجمه اینجا می‌آید —"
+            if not running and not vis and (not log or log.strip() == default_log):
+                _bt = str(run_btn_v or "")
+                if ("متوقف" in _bt) or ("⏹" in _bt):
+                    return (sid, gr.update(value=sid), gr.update(value=sid),
+                            gr.update(value="🚀  شروع ترجمه")) + empty[4:]
+                return empty
+            btn = "⏹  متوقف ترجمه" if running else "🚀  شروع ترجمه"
+            show_card = bool(vis or (running and live_cnt > 0))
+            _dbg_sz = ""
+            try:
+                if dl_dbg and os.path.isfile(dl_dbg):
+                    _dbg_sz = f" ({human_size(os.path.getsize(dl_dbg))})"
+            except Exception:
+                pass
+            return (
+                sid,
+                gr.update(value=sid),
+                gr.update(value=sid),
+                gr.update(value=btn),
+                gr.update(value=log) if (log and log_changed) else gr.update(),
+                gr.update(value=dl, label=_dl_label(dl), visible=vis) if vis else gr.update(),
+                gr.update(visible=False),
+                gr.update(visible=show_card),
+                gr.update(),
+                gr.update(),
+                gr.update(value=dl_dbg,
+                          label=str(TX("app.download_debug", "⬇ دانلود دیباگ")) + _dbg_sz,
+                          visible=bool(dl_dbg and vis)),
+                gr.update(visible=False),
+                gr.update(visible=bool(dl_dbg and vis)),
+                gr.update(),
+                gr.update(),
+            )
+
+        _poll_outputs = [session_id, sid_box, sid_holder, run_btn, log_box, dl_btn, btn_view, result_group, viewer_html, html_state,
+                         dl_btn_debug, btn_view_debug, debug_row, html_debug_state, prog_html]
+
+        def _scan_live_dir(live_dir):
+            try:
+                fs = [f for f in os.listdir(live_dir)
+                      if f.lower().endswith(".jpg") and f.startswith("live_")
+                      and not f.lower().endswith("_base.jpg")]
+            except Exception:
+                return []
+            fs.sort()
+            return [os.path.join(live_dir, f) for f in fs]
+
+        def _dbg_sibling(live_dir: str) -> str:
+            try:
+                base = os.path.dirname(os.path.abspath(live_dir))
+                cand = os.path.join(base, "live_debug")
+                if os.path.isdir(cand):
+                    return cand
+            except Exception:
+                pass
+            return ""
+
+        def _live_total_of(d: str) -> int:
+            try:
+                with open(os.path.join(d, "total.txt"), encoding="utf-8") as f:
+                    return int(f.read().strip() or 0)
+            except Exception:
+                return 0
+
+        def _write_live_reader(live_dir: str, dbg_dir: str = "",
+                               run: str = "") -> str:
+            import gradio as _gr
+            gv = getattr(_gr, "__version__", "4")
+            try:
+                major = int(str(gv).split(".")[0] or 4)
+            except Exception:
+                major = 4
+            prefix = "/gradio_api/file=" if major >= 5 else "/file="
+            d = str(live_dir).replace(os.sep, "/")
+            if not d.endswith("/"):
+                d += "/"
+            dbg_q = ""
+            if dbg_dir:
+                dbg_q = str(dbg_dir).replace(os.sep, "/")
+                if not dbg_q.endswith("/"):
+                    dbg_q += "/"
+            run_tok = str(run or "").strip() or str(int(time.time() * 1000))
+            _uit_head = _ui_t_head()
+            html = (_LIVE_READER_TMPL
+                    .replace("</style></head>", "</style>" + _uit_head + "</head>")
+                    .replace("__PREFIX__", prefix)
+                    .replace("__DIR__", urllib.parse.quote(d, safe="/"))
+                    .replace("__DBGDIR__", urllib.parse.quote(dbg_q, safe="/"))
+                    .replace("__RUN__", run_tok)
+                    .replace("__NEKO__", _neko_script()))
+            path = os.path.join(live_dir, "live_reader.html")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(html)
+            return path
+
+        def _start_live_slicer(live_dir: str, job: dict) -> None:
+            try:
+                from PIL import Image as _PILImage
+            except Exception:
+                return
+            state = {"stop": False}
+
+            def _slice_one(path: str, st_mtime_ms: int) -> None:
+                try:
+                    slot = os.path.basename(path)[5:-4]
+                    mark = os.path.join(live_dir, "w_%s.json" % slot)
+                    try:
+                        with open(mark, encoding="utf-8") as f:
+                            old = json.load(f) or {}
+                        if int(old.get("src") or 0) == st_mtime_ms:
+                            return
+                    except Exception:
+                        pass
+                    with _PILImage.open(path) as im:
+                        im = im.convert("RGB")
+                        w, h = im.size
+                        n = 0
+                        if h > 2000:
+                            n = (h + 1999) // 2000
+                            for k in range(n):
+                                chk = im.crop(
+                                    (0, k * 2000, w, min(h, (k + 1) * 2000)))
+                                fp = os.path.join(
+                                    live_dir, "w_%s_%d.jpg" % (slot, k + 1))
+                                tmp = fp + ".tmp"
+                                chk.save(tmp, format="JPEG", quality=82,
+                                         optimize=True, progressive=True)
+                                os.replace(tmp, fp)
+                    try:
+                        if int(os.path.getmtime(path) * 1000) != st_mtime_ms:
+                            return
+                    except OSError:
+                        return
+                    tmpm = mark + ".tmp"
+                    with open(tmpm, "w", encoding="utf-8") as f:
+                        json.dump({"n": n, "src": st_mtime_ms}, f)
+                    os.replace(tmpm, mark)
+                except Exception:
+                    pass
+
+            def _worker():
+                seen = {}
+                idle = 0.0
+                while not state.get("stop") and os.path.isdir(live_dir):
+                    changed = False
+                    try:
+                        for f in os.listdir(live_dir):
+                            if not (f.startswith("live_")
+                                    and f.endswith(".jpg")):
+                                continue
+                            if f.endswith("_base.jpg"):
+                                continue
+                            p = os.path.join(live_dir, f)
+                            try:
+                                mt = os.path.getmtime(p)
+                            except OSError:
+                                continue
+                            if seen.get(f) == mt:
+                                continue
+                            seen[f] = mt
+                            changed = True
+                            _slice_one(p, int(mt * 1000))
+                    except Exception:
+                        pass
+                    idle = (0.0 if changed else idle + 0.25)
+                    time.sleep(0.25 if idle < 300 else 2.0)
+
+            threading.Thread(target=_worker, daemon=True,
+                             name="manga-live-slicer").start()
+            with job["lock"]:
+                job["live_slicer"] = state
+
+        def _on_sid_reconnect(sid_v):
+            sid = (sid_v or "").strip()
+            if not sid:
+                return
+            try:
+                sid = _find_active_sid(sid) or sid
+            except Exception:
+                pass
+            job = live_jobs.get(sid)
+            if job is not None:
+                with job["lock"]:
+                    job["_live_force_push"] = True
+                    job["_log_force_push"] = True
+        try:
+            sid_holder.change(_on_sid_reconnect, inputs=[sid_holder], outputs=None,
+                              queue=False)
+        except Exception:
+            try:
+                sid_box.change(_on_sid_reconnect, inputs=[sid_box], outputs=None,
+                               queue=False)
+            except Exception:
+                pass
+
+        def _poll_live_gallery(sid_v, sid_box_v):
+            pref = (sid_v or sid_box_v or "").strip()
+            job = live_jobs.get(pref)
+            if job is None:
+                return gr.update(), gr.update(), gr.update()
+            live_dir = job.get("live_dir")
+            files = _scan_live_dir(live_dir) if live_dir else []
+            dbg_dir = job.get("live_dbg_dir")
+            dbg_files = _scan_live_dir(dbg_dir) if dbg_dir else []
+            with job["lock"]:
+                prev = list(job.get("live_files") or [])
+                prev_dbg = list(job.get("live_dbg_files") or [])
+                running = bool(job.get("running")) and (
+                    job.get("proc") is None or job["proc"].poll() is None)
+                if files != prev or dbg_files != prev_dbg:
+                    job["live_files"] = files
+                    job["live_dbg_files"] = dbg_files
+                    job["_live_was_running"] = running
+                    job["ts"] = time.time()
+                _pushed = job.get("_live_last_push") or ()
+                _now_push = (running, tuple(files), tuple(dbg_files))
+                job["_live_last_push"] = _now_push
+                _force = bool(job.get("_live_force_push"))
+                if _force:
+                    job["_live_force_push"] = False
+                need_push = _force or (_pushed != _now_push) \
+                    or not job.get("_live_pushed_once")
+                job["_live_pushed_once"] = True
+            if not need_push:
+                return gr.update(), gr.update(), gr.update()
+            if not running:
+                tot_end = _live_total_of(live_dir) if live_dir else 0
+                n_end = len(files)
+                if n_end > 0 or tot_end > 0:
+                    if tot_end > 0:
+                        lbl_end = "📖 نمایش (%d/%d صفحه)" % (n_end, tot_end)
+                    elif n_end > 1:
+                        lbl_end = "📖 نمایش (%d صفحه)" % n_end
+                    else:
+                        lbl_end = "📖 نمایش (۱ صفحه)"
+                    return (gr.update(value=lbl_end, visible=True),
+                            gr.update(),
+                            gr.update(visible=False))
+                return (gr.update(visible=False), gr.update(), gr.update())
+            tot = _live_total_of(live_dir) if live_dir else 0
+            if tot > 0:
+                label = "📖 نمایش (%d/%d صفحه)" % (len(files), tot)
+            elif len(files) > 1:
+                label = "📖 نمایش (%d صفحه)" % len(files)
+            else:
+                label = "📖 نمایش (۱ صفحه)"
+            return (gr.update(value=label, visible=True),
+                    gr.update(visible=True),
+                    gr.update(visible=False))
+        try:
+            _timer = gr.Timer(1.0, active=True)
+            _tick_evt = _timer.tick(
+                _poll_job_status,
+                inputs=[sid_holder, sid_box, run_btn, log_box],
+                outputs=_poll_outputs,
+                queue=False,
+                concurrency_limit=1,
+            )
+            try:
+                
+                _tick_evt.then(
+                    fn=None,
+                    inputs=[session_id, sid_box, run_btn, log_box],
+                    outputs=[],
+                    js=save_job_js,
+                    queue=False,
+                )
+            except Exception:
+                pass
+        except Exception:
+            try:
+                demo.load(_poll_job_status, inputs=[session_id, sid_box, run_btn, log_box], outputs=_poll_outputs)
+            except Exception:
+                pass
+
+        try:
+            _timer_g = gr.Timer(1.5, active=True)
+            _timer_g.tick(
+                _poll_live_gallery,
+                inputs=[sid_holder, sid_box],
+                outputs=[live_btn, result_group, btn_view_debug],
+                queue=False,
+                concurrency_limit=1,
+            )
+        except Exception:
+            pass
+
+        def _cleanup_old_jobs():
+            _file_ttl = _web_file_ttl() if _web_host() else JOB_TTL
+            while True:
+                try:
+                    now = time.time()
+                    dead = []
+                    for sid, job in list(live_jobs.items()):
+                        try:
+                            with job["lock"]:
+                                alive = job.get("proc") is not None and job["proc"].poll() is None
+                                ts = job.get("ts") or 0
+                            _seen = _web_last_seen_of(sid[:12])
+                            if _seen > ts:
+                                ts = _seen
+                            if not alive and (now - ts) > _file_ttl:
+                                dead.append(sid)
+                                out_sub = os.path.join(OUT_DIR, sid[:12])
+                                if os.path.isdir(out_sub):
+                                    shutil.rmtree(out_sub, ignore_errors=True)
+                        except Exception:
+                            dead.append(sid)
+                    for sid in dead:
+                        live_jobs.pop(sid, None)
+
+                    if os.path.isdir(OUT_DIR):
+                        _busy12 = set()
+                        for _jsid, _jb in list(live_jobs.items()):
+                            try:
+                                if _job_running(_jb):
+                                    _busy12.add(str(_jsid)[:12])
+                            except Exception:
+                                pass
+                        for name in os.listdir(OUT_DIR):
+                            p = os.path.join(OUT_DIR, name)
+                            if not os.path.isdir(p):
+                                continue
+                            if name in _busy12:
+                                continue
+                            if len(name) == 12 and all(c in "0123456789abcdef" for c in name.lower()):
+                                try:
+                                    mtime = os.path.getmtime(p)
+                                    for root, dirs, files in os.walk(p):
+                                        for f in files:
+                                            try:
+                                                mtime = max(mtime, os.path.getmtime(os.path.join(root, f)))
+                                            except Exception:
+                                                pass
+                                    _seen = _web_last_seen_of(name)
+                                    if _seen > mtime:
+                                        mtime = _seen
+                                    if (now - mtime) > _file_ttl:
+                                        shutil.rmtree(p, ignore_errors=True)
+                                        with _web_seen_lock:
+                                            _WEB_LAST_SEEN.pop(name, None)
+                                        try:
+                                            print(f"[🧹 وب] پوشهٔ خروجیِ کهنه پاک شد: "
+                                                  f"{name} (بیش از "
+                                                  f"{int(_file_ttl // 60)} دقیقه از "
+                                                  f"آخرین حضور)")
+                                        except Exception:
+                                            pass
+                                except Exception:
+                                    pass
+
+                    old_sess = os.path.join(WORK_DIR, "sessions")
+                    if os.path.isdir(old_sess):
+                        for name in os.listdir(old_sess):
+                            if name == "web_last_seen.json":
+                                continue
+                            fp = os.path.join(old_sess, name)
+                            try:
+                                if (now - os.path.getmtime(fp)) > _file_ttl:
+                                    if os.path.isfile(fp):
+                                        os.remove(fp)
+                                    elif os.path.isdir(fp):
+                                        shutil.rmtree(fp, ignore_errors=True)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                time.sleep(60)
+
+        def _sid_box_sync(sid_v, sid_box_v):
+            preferred = (sid_v or sid_box_v or "").strip()
+            if not preferred:
+                return (gr.update(),) * 15
+            return _poll_job_status(preferred, preferred)
+
+        try:
+            sid_box.change(
+                _sid_box_sync,
+                inputs=[session_id, sid_box],
+                outputs=_poll_outputs,
+            )
+        except Exception:
+            pass
+
+        _direct_restore_js = f"""
+() => {{
+  try {{
+    const job = JSON.parse(localStorage.getItem("{JOB_KEY}") || "{{}}");
+    const sid = (localStorage.getItem("manga_sid") || job.sid || "").trim();
+    const log = (job.log || "").toString();
+    const running = !!job.running;
+    const btn = running ? "⏹  متوقف ترجمه" : "🚀  شروع ترجمه";
+    return [sid, sid, sid, btn, log];
+  }} catch (e) {{
+    return ["", "", "", "🚀  شروع ترجمه", ""];
+  }}
+}}
+"""
+
+        def _apply_direct_restore(sid, sid2, btn, log):
+            sid = (sid or sid2 or "").strip()
+            log = (log or "").strip()
+            btn = (btn or "").strip() or "🚀  شروع ترجمه"
+            if not sid and not log:
+                return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+            server_log = ""
+            still = False
+            if sid:
+                job = _get_job(sid)
+                meta = _load_job_meta(sid)
+                with job["lock"]:
+                    if meta.get("log") and (
+                        not job.get("log")
+                        or len(meta.get("log") or "") > len(job.get("log") or "")
+                    ):
+                        job["log"] = meta["log"]
+                    still = _job_running(job)
+                    server_log = job.get("log") or ""
+            client_wants_run = ("متوقف" in btn) or ("⏹" in btn)
+            if still:
+                btn = "⏹  متوقف ترجمه"
+            elif client_wants_run and not still:
+                
+                if server_log or log:
+                    tail = "\n\n⚠ بعد از رفرش اتصال به پروسه قطع شد. اگر کار تمام نشده دوباره Start بزنید."
+                    base = server_log if len(server_log) >= len(log) else log
+                    if "اتصال به پروسه قطع شد" not in base:
+                        log = base + tail
+                    else:
+                        log = base
+                btn = "🚀  شروع ترجمه"
+            final_log = server_log if (server_log and len(server_log) >= len(log or "")) else (log or server_log)
+            return (
+                sid if sid else gr.update(),
+                gr.update(value=sid) if sid else gr.update(),
+                gr.update(value=sid) if sid else gr.update(),  
+                gr.update(value=btn),
+                gr.update(value=final_log) if final_log else gr.update(),
+            )
+
+        try:
+            demo.load(
+                fn=None,
+                js=_direct_restore_js,
+                outputs=[session_id, sid_box, sid_holder, run_btn, log_box],
+            )
+        except Exception:
+            try:
+                demo.load(
+                    _apply_direct_restore,
+                    inputs=None,
+                    outputs=[session_id, sid_box, sid_holder, run_btn, log_box],
+                    js=_direct_restore_js,
+                )
+            except Exception:
+                pass
+
+        def _hydrate_after_js(sid, holder):
+            preferred = (sid or holder or "").strip()
+            if not preferred:
+                return (gr.update(),) * 15
+            return _poll_job_status(preferred, preferred)
+
+        try:
+            demo.load(
+                _hydrate_after_js,
+                inputs=[sid_holder, sid_box],
+                outputs=_poll_outputs,
+            )
+        except Exception:
+            pass
+
+        if _web_host():
+            try:
+                _web_seen_load()
+            except Exception:
+                pass
+            threading.Thread(target=_cleanup_old_jobs, daemon=True).start()
+
+        def _reader_file_url(path: str) -> str:
+            if not path or not os.path.isfile(path):
+                return ""
+            import gradio as _gr
+            gv = getattr(_gr, "__version__", "4")
+            major = int(str(gv).split(".")[0] or 4)
+            prefix = "/gradio_api/file=" if major >= 5 else "/file="
+            return prefix + str(path).replace(os.sep, "/")
+
+        reader_url_box = gr.Textbox(value="", visible=False, elem_id="manga_reader_url")
+
+        open_live_js = """
+(url) => {
+  const u = (url || "").toString().trim();
+  const isDesk = (new URLSearchParams(location.search)).get('desktop') === '1'
+                 || !!(window.pywebview);
+  if (!u) {
+    if (!isDesk) { alert("هنوز صفحه‌ای آماده نشده — چند لحظه بعد دوباره بزن."); }
+    return [];
+  }
+  if (isDesk) { window.location.href = u; return []; }
+  window.__mangaCloseReader = () => {
+    try {
+      const ov = document.getElementById('mangaReaderOverlay');
+      if (ov && ov.parentNode) ov.parentNode.removeChild(ov);
+    } catch (e) {}
+    try {
+      const _fsEl = document.fullscreenElement || document.webkitFullscreenElement
+        || document.mozFullScreenElement || document.msFullscreenElement;
+      if (_fsEl) {
+        const _ex = document.exitFullscreen || document.webkitExitFullscreen
+          || document.mozCancelFullScreen || document.msExitFullscreen;
+        if (_ex) { try { _ex.call(document); } catch (e) {} }
+      }
+    } catch (e) {}
+    try {
+      document.removeEventListener('fullscreenchange', window.__mangaFsChange);
+      document.removeEventListener('webkitfullscreenchange', window.__mangaFsChange);
+    } catch (e) {}
+  };
+  try { window.__mangaCloseReader(); } catch (e) {}
+  const ov = document.createElement('div');
+  ov.id = 'mangaReaderOverlay';
+  ov.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;'
+    + 'width:100vw;height:100vh;margin:0;padding:0;z-index:2147483630;'
+    + 'background:#000;';
+  try {
+    const _fsc = () => {
+      window.__mangaFsChange = () => {
+        try {
+          const _on = document.fullscreenElement || document.webkitFullscreenElement
+            || document.mozFullScreenElement || document.msFullscreenElement;
+          if (!_on) { window.__mangaCloseReader(); }
+        } catch (e) {}
+      };
+      document.addEventListener('fullscreenchange', window.__mangaFsChange);
+      document.addEventListener('webkitfullscreenchange', window.__mangaFsChange);
+    };
+    _fsc();
+  } catch (e) {}
+  const fr = document.createElement('iframe');
+  fr.title = 'نمایش';
+  fr.allow = 'fullscreen';
+  fr.style.cssText = 'position:absolute;top:0;left:0;width:100%;'
+    + 'height:100%;border:0;display:block;background:#000;';
+  let injected = false;
+  fr.addEventListener('load', () => {
+    try {
+      const d = fr.contentDocument;
+      if (!d) return;
+      if (d.getElementById('mangaOvClose')) { injected = true; return; }
+      const bar = d.querySelector('.bar') || d.body;
+      if (!bar) return;
+      const b = d.createElement('button');
+      b.type = 'button';
+      b.id = 'mangaOvClose';
+      b.className = 'zbtn';
+      b.textContent = '✕';
+      b.title = 'بازگشت به صفحهٔ اصلی';
+      b.setAttribute('aria-label', 'بازگشت به صفحهٔ اصلی');
+      b.style.cssText = 'background:#2a1215;border-color:#ff4a3d;'
+        + 'color:#ff8d84;font-weight:700;flex:none;';
+      b.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        try { parent.__mangaCloseReader(); } catch (e) {}
+      });
+      bar.appendChild(b);
+      d.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+          try { parent.__mangaCloseReader(); } catch (e) {}
+        }
+      }, true);
+      // فول‌اسکرین خودکار در کلود: اولین لمس/کلیک داخل iframe
+      // همان لحظه overlay را تمام‌صفحه میکند (کلید API ژست لازم دارد).
+      try {
+        const _iframeFs = () => {
+          try { d.removeEventListener('pointerdown', _iframeFs);
+                d.removeEventListener('touchstart', _iframeFs);
+                d.removeEventListener('keydown', _iframeFs); } catch (e2) {}
+          try { parent.__mangaOvFsGesture && parent.__mangaOvFsGesture(); } catch (e2) {}
+        };
+        d.addEventListener('pointerdown', _iframeFs, { passive: true, capture: true });
+        d.addEventListener('touchstart', _iframeFs, { passive: true, capture: true });
+        d.addEventListener('keydown', _iframeFs, { passive: true, capture: true });
+      } catch (e) {}
+      injected = true;
+    } catch (e) { injected = false; }
+  });
+  fr.src = u;
+  ov.appendChild(fr);
+  const x = document.createElement('button');
+  x.type = 'button';
+  x.textContent = '✕';
+  x.title = 'بازگشت به صفحهٔ اصلی';
+  x.setAttribute('aria-label', 'بازگشت به صفحهٔ اصلی');
+  x.style.cssText = 'position:absolute;top:10px;left:10px;z-index:3;'
+    + 'width:42px;height:42px;border-radius:21px;'
+    + 'border:1px solid rgba(255,74,61,.55);background:rgba(20,10,10,.85);'
+    + 'color:#ff8d84;font-size:19px;font-weight:700;line-height:1;'
+    + 'cursor:pointer;backdrop-filter:blur(6px);display:flex;'
+    + 'align-items:center;justify-content:center;';
+  x.addEventListener('click', window.__mangaCloseReader);
+  setTimeout(() => { if (!injected) { try { ov.appendChild(x); } catch (e) {} } }, 2500);
+  document.body.appendChild(ov);
+  const _ovFsOn = () => {
+    try {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement
+                || document.mozFullScreenElement || document.msFullscreenElement);
+    } catch (e) { return false; }
+  };
+  const _ovFsTry = () => {
+    try {
+      if (_ovFsOn()) return true;
+      const _req = ov.requestFullscreen || ov.webkitRequestFullscreen
+        || ov.mozRequestFullScreen || ov.msRequestFullscreen;
+      if (_req) {
+        const _pr = _req.call(ov);
+        if (_pr && _pr.catch) { _pr.catch(() => {}); }
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  };
+  const _ovFsGesture = () => {
+    try {
+      if (_ovFsOn()) { _ovFsStop(); return; }
+      _ovFsTry();
+      setTimeout(_ovFsStop, 0);
+    } catch (e) { _ovFsStop(); }
+  };
+  const _ovFsStop = () => {
+    try {
+      document.removeEventListener('pointerdown', _ovFsGesture);
+      document.removeEventListener('touchstart', _ovFsGesture);
+      document.removeEventListener('keydown', _ovFsGesture);
+    } catch (e) {}
+    try {
+      window.__mangaOvFsGesture = null;
+    } catch (e) {}
+  };
+  const _ovFsKick = () => {
+    try {
+      if (_ovFsOn()) return;
+      _ovFsTry();
+      if (!_ovFsOn()) {
+        // کلود: کلیکها همه داخل iframe میروند و به documentِ والد نمی‌رسند؛
+        // پس ژستِ فول‌اسکرین را داخل خودِ iframe هم تزریق میکنیم.
+        window.__mangaOvFsGesture = _ovFsGesture;
+        document.addEventListener('pointerdown', _ovFsGesture, { passive: true });
+        document.addEventListener('touchstart', _ovFsGesture, { passive: true });
+        document.addEventListener('keydown', _ovFsGesture, { passive: true });
+        setTimeout(_ovFsStop, 120000);
+      }
+    } catch (e) {}
+  };
+  try {
+    const _req = ov.requestFullscreen || ov.webkitRequestFullscreen
+      || ov.mozRequestFullScreen || ov.msRequestFullscreen;
+    if (_req) {
+      const _pr = _req.call(ov);
+      if (_pr && _pr.catch) {
+        _pr.catch(() => { setTimeout(_ovFsKick, 0); });
+      }
+    }
+  } catch (e) { setTimeout(_ovFsKick, 0); }
+  return [];
+}
+"""
+
+        def _open_live_viewer(sid, sid_box_v):
+            preferred = (sid or sid_box_v or "").strip()
+            sid2 = _find_active_sid(preferred) or preferred
+            job = _get_job(sid2) if sid2 else None
+            url = ""
+            if job:
+                with job["lock"]:
+                    d = job.get("live_dir")
+                    rt = job.get("live_run") or ""
+                    _sl = job.get("live_slicer")
+                if d and os.path.isdir(d):
+                    if not _sl:
+                        try:
+                            _start_live_slicer(d, job)
+                        except Exception:
+                            pass
+                    try:
+                        path = os.path.join(d, "live_reader.html")
+                        if not os.path.isfile(path):
+                            rt = str(int(time.time() * 1000))
+                            _write_live_reader(d, dbg_dir=_dbg_sibling(d), run=rt)
+                            with job["lock"]:
+                                job["live_run"] = rt
+                        url = _reader_file_url(path)
+                        if rt:
+                            url += ("&" if "?" in url else "?") + "v=" + rt
+                    except Exception:
+                        url = ""
+            return url
+
+        try:
+            live_btn.click(
+                fn=_open_live_viewer,
+                inputs=[session_id, sid_box],
+                outputs=[reader_url_box],
+            ).then(
+                fn=None,
+                inputs=[reader_url_box],
+                outputs=[],
+                js=open_live_js,
+            )
+        except Exception:
+            pass
+
+        try:
+            demo.load(None, None, None, js=_dark_js_src())
+        except Exception:
+            try:
+                demo.load(js=_dark_js_src())
+            except Exception:
+                pass
+
+        try:
+            demo.load(None, None, None, js=_browser_extract_js())
+        except Exception:
+            try:
+                demo.load(js=_browser_extract_js())
+            except Exception:
+                pass
+
+        try:
+            demo.load(None, None, None, js=_prov_keys_js())
+        except Exception:
+            try:
+                demo.load(js=_prov_keys_js())
+            except Exception:
+                pass
+
+        _qtip_texts = {
+            "manga_cb_twopass": TX("app.two_pass_info",
+                                   "پاسِ اول بلوکها را مییابد، پاسِ دوم متنِ داخلشان را دقیق بازمیخواند — پیش‌فرض روشن"),
+            "manga_cb_thinking": TX("app.thinking_info",
+                                    "سطح High — برای جمینای و OpenAI-سازگارها؛ پیش‌فرض روشن"),
+            "manga_cb_faketest": TX("app.fake_test_info",
+                                    "به‌جای API، متنِ الکی داخل حباب‌ها رندر میشود — چکِ استخراج/پاکسازی/رندر بدون کلید"),
+            "manga_cb_cleanup": TX("app.cleanup_mode_info",
+                                   "فقط پاکسازی متن (inpaint) بدون ترجمه — کلید API لازم نیست"),
+            "manga_cb_debug": TX("app.web_debug_info",
+                                 "مربعِ رنگی دور هر بلوک + خروجیِ دیباگ جدا (مثلاً PDF → *_debug.pdf)"),
+            "manga_cb_safety": TX("app.safety_info",
+                                  "فیلترهای گوگل BLOCK_NONE میشوند (ضدِ سانسور) — پیش‌فرض خاموش"),
+            "manga_max_tokens": TX("app.max_tokens_info",
+                                   "خودکار = سرویس‌دهنده خودش مدیریت میکند؛ چپترِ طولانیِ ناتمام؟ عدد را بالا ببرید"),
+            "manga_max_tokens_custom": TX("app.max_tokens_custom_info",
+                                          "عددِ دلخواه سقفِ توکنِ خروجی — حداقل ۱۰۲۴"),
+            "manga_inp_path": TX("app.url_info",
+                                 "چند لینک = هر لینک در یک خط (اینتر) — کاما هم کار می‌کند. «آدرس فصلِ ۲۰ > آدرس فصلِ ۲۴» بازهٔ کاملِ فصلها، «…/1 > 14.jpg» از اول تا آخر، «…/1 < 14.jpg» از آخر به اول، «…/*.jpg» هرچه پیدا کند — همه با هم ترجمه می‌شوند."),
+            "manga_provider": TX("app.ai_menu_info",
+                                 "«auto» (با مدلِ اضافهشده) خودش بینِ Gemini و مدل‌های شما اولینِ در دسترس را انتخاب میکند. مدلِ مشخص = فقط همان. «custom» = فیلدهای همین صفحه. حذفِ مدل = انتخابش در منو + ✖ِ کنارِ منو. «+ افزودن» مدلِ فعلی را در لیست ثبت میکند؛ در منو میآید و در بکاپ ذخیره میشود."),
+            "manga_api_base": TX("app.api_base_info",
+                                 "۴ فرمت خودکار شناخته می‌شود: …/chat/completions | …/responses | …/messages (Anthropic) | …:generateContent (Google) — لینک کامل endpoint را هم می‌شود چسباند؛ https:// اگر جا افتاده باشد خودکار اضافه می‌شود."),
+            "manga_api_keys": TX("app.api_keys_info",
+                                 "چند کلید با کاما = چرخش خودکار. کلید فقط در localStorage مرورگر شما می‌ماند — نه روی سرور. با 👁 دیده میشود. از aistudio.google.com (Gemini) یا سرویس دلخواه خودتان بگیرید."),
+            "manga_model": TX("app.model_info",
+                              "چند مدل با کاما = فال‌بکِ خودکار (مثال: gemini-3.5-flash-lite,gemini-3.8-flash). ↻ همهٔ مدلهایِ رایگان را داخلِ فیلد می‌نویسد. خالی = پیش‌فرض."),
+            "manga_ocr_lang": TX("app.ocr_lang_info",
+                                 "زبانهای حباب‌ها را تیک بزن (مثلاً فقط ژاپنی، یا ژاپنی+انگلیسی، یا همه). مانهوای فارسی/انگلیسی → فقط انگلیسی کافی است."),
+            "manga_quality": TX("app.quality_info",
+                                "کیفیت فشرده‌سازی تصویر خروجی — ۹۰ به بالا = بدون افتِ محسوس"),
+            "manga_sl_workers": TX("app.ocr_workers_info",
+                                   "تعداد ورکرِ موازی OCR — فقط حالت تک‌عکس"),
+            "manga_sl_bubbles": TX("app.bubbles_info",
+                                   "چند حباب در هر درخواست ترجمه به AI فرستاده شود"),
+            "manga_sl_batchw": TX("app.batch_info",
+                                  "بستهٔ ترجمهٔ موازی — هر بسته با کلید جدا"),
+            "manga_sl_timeout": TX("app.timeout_info",
+                                   "حداکثر انتظار برای پاسخ هر درخواست (ثانیه)"),
+            "manga_sl_maxre": TX("app.max_retry_info",
+                                 "حداکثر تلاش مجدد برای هر ترجمه"),
+            "manga_sl_delay": TX("app.delay_info",
+                                 "تأخیر بین درخواست‌ها (ثانیه) — ضدِ محدودیتِ نرخ"),
+            "manga_sl_temp": TX("app.temperature_info",
+                                "خلاقیت — ۰.۳ تحت‌اللفظی، ۰.۷+ محاوره‌ای و روان"),
+            "manga_sl_topp": TX("app.topp_info",
+                                "تنوع واژگان — ۰.۹ بهترین تعادل"),
+            "manga_readord": TX("app.order_info",
+                                "ترتیب خواندن حباب‌ها در صفحه — rtl برای مانگای راست‌به‌چپ"),
+            "manga_clean_method": TX("app.cleanup_info",
+                                     "lama-manga = سبک و سریع | big-lama = دقیقتر و سنگینتر | opencv = فوری بدون مدل (فقط حبابهای ساده)"),
+            "manga_device": TX("app.device_info",
+                               "دستگاه پردازش استخراج و پاکسازی — فقط وقتی سرور GPU دارد نمایش داده میشود"),
+            "manga_prompt_mode": TX("app.prompt_mode_info",
+                                    "حرفه‌ای = فرآیند تفکر سه‌گانه برای Flash و Pro | سبک = برای Flash Lite و مدلهای سبکِ غیر Gemini"),
+            "manga_prompt_body": TX("app.prompt_info",
+                                    "همین متن بهعنوان قوانین ترجمه به مدل فرستاده میشود — خالی = پرامپت خودکارِ بر اساس سبک و مدل"),
+        }
+        try:
+            _qtip_json = json.dumps(_qtip_texts, ensure_ascii=False)
+        except Exception:
+            _qtip_json = "{}"
+        _prog_res_json = json.dumps(
+            [[p, k, u] for p, k, u in _WEB_PROG_COUNT_RES], ensure_ascii=False)
+        _prog_phases_json = json.dumps(
+            [list(x) for x in _WEB_PROG_PHASES], ensure_ascii=False)
+        _prog_js = """() => {
+window.__mangaUpdateProg = function(logText, btnLabel) {
+  try {
+    const host = document.getElementById('manga_prog_row');
+    if (!host) return;
+    const log = (logText || '').toString();
+    if (!log || log.indexOf('— لاگ بعد') === 0) {
+      if (host.__mp) { host.innerHTML = ''; host.__mp = ''; }
+      return;
+    }
+    const running = !!(btnLabel && (btnLabel.indexOf('متوقف') >= 0 || btnLabel.indexOf('⏹') >= 0));
+    const RES = __PROG_RES__.map(r => [new RegExp(r[0]), r[1], r[2]]);
+    const PHASES = __PROG_PHASES__;
+    const tail = log.split('\\n').slice(-400);
+    const marks = {};
+    let extDoneIdx = null, readyIdx = null, readyPage = 0, termIdx = -1, termPhase = '';
+    let extTot = 0;
+    tail.forEach((ln, idx) => {
+      for (const [rx, kind, unit] of RES) {
+        const m = rx.exec(ln);
+        if (m) marks[kind] = [idx, parseInt(m[1], 10), parseInt(m[2], 10), unit];
+      }
+      if (marks['استخراج متن'] && marks['استخراج متن'][2]) extTot = marks['استخراج متن'][2];
+      if (extDoneIdx === null && ln.indexOf('صفحه کامل شد') >= 0) extDoneIdx = idx;
+      const rm = /(\\d{1,4})\\s+آماده شد/.exec(ln);
+      if (rm) { readyIdx = idx; readyPage = parseInt(rm[1], 10); }
+      for (const [k, v] of PHASES) {
+        if (ln.indexOf(k) >= 0 && (v === 'تمام شد' || v === 'خطا' || v === 'لغو شد')) {
+          termIdx = idx; termPhase = v;
+        }
+      }
+      if (ln.indexOf('❌ خطا') >= 0 || ln.indexOf('خطا —') >= 0) {
+        termIdx = idx; termPhase = 'خطا';
+      }
+    });
+    if (extTot > 0 && marks['استخراج متن']) extTot = Math.max(extTot, marks['استخراج متن'][2] || 0);
+    let events = [];
+    for (const kind in marks) {
+      const [idx, cur, tot, unit] = marks[kind];
+      if (kind === 'استخراج متن' && extDoneIdx !== null && idx < extDoneIdx) continue;
+      events.push([idx, kind, cur, tot, unit]);
+    }
+    if (readyIdx !== null) {
+      if (extTot > 0) events.push([readyIdx, 'ترجمه', readyPage, extTot, 'صفحهٔ']);
+      else events.push([readyIdx, 'رندر و ذخیره', readyPage + 1, 0, 'صفحهٔ']);
+    }
+    if (termIdx >= 0) events.push([termIdx, termPhase, readyPage, 0, '']);
+    let ph = '', cur = 0, tot = 0, unit = '';
+    if (events.length) {
+      events.sort((a, b) => a[0] - b[0]);
+      const e = events[events.length - 1];
+      ph = e[1]; cur = e[2]; tot = e[3]; unit = e[4];
+    } else {
+      for (let i = tail.length - 1; i >= 0; i--) {
+        let hit = false;
+        for (const [k, v] of PHASES) {
+          if (tail[i].indexOf(k) >= 0) { ph = v; hit = true; break; }
+        }
+        if (hit) break;
+      }
+      cur = readyPage;
+    }
+    const done = !running && (log.indexOf('✅') >= 0 || log.indexOf('تمام شد') >= 0);
+    if (!running && !done && !ph && !events.length) {
+      if (host.__mp) { host.innerHTML = ''; host.__mp = ''; }
+      return;
+    }
+    let cls = '', pct = 0, now = 0;
+    if (done) { cls = ' done'; pct = 100; now = tot; }
+    else if (!running && !done) {
+      cls = ' err';
+      let ev = null;
+      for (let i = events.length - 1; i >= 0; i--) {
+        if (events[i][3] > 0) { ev = events[i]; break; }
+      }
+      if (ev) {
+        now = Math.min(ev[2], ev[3]);
+        tot = ev[3]; cur = now; unit = ev[4];
+        pct = Math.floor(now * 100 / tot);
+      } else {
+        now = cur;
+        pct = cur > 0 ? 100 : 0;
+      }
+    } else {
+      now = tot > 0 ? Math.min(cur, tot) : cur;
+      pct = tot > 0 ? Math.floor(now * 100 / tot) : 0;
+    }
+    let txt;
+    if (done) {
+      txt = '✅ تمام شد — ' + (tot > 0 ? tot : cur) + ' صفحه'
+        + (tot > 0 ? ' (' + tot + '/' + tot + ')' : '');
+    } else if (!running && !done) {
+      if (tot > 0) {
+        txt = '❌ خطا — تا لحظهٔ خطا: ' + now + ' از ' + tot
+          + (unit ? ' ' + unit : '') + ' (' + pct + '٪)';
+      } else {
+        txt = '❌ خطا — آخرین صفحهٔ آماده: ' + cur;
+      }
+    } else if (ph) {
+      if (tot > 0) {
+        if (unit === 'صفحهٔ') txt = '📊 ' + ph + ' — صفحهٔ ' + now + ' از ' + tot + ' (' + pct + '٪)';
+        else txt = '📊 ' + ph + ' — ' + now + ' از ' + tot + (unit ? ' ' + unit : '') + ' (' + pct + '٪)';
+      } else txt = '📊 ' + ph + '…';
+    } else txt = '📊 در حال شروع…';
+    const html = '<div class="mprog"><div class="mprog-track">'
+      + '<div class="mprog-fill' + cls + '" style="width:' + pct + '%"></div></div>'
+      + '<div class="mprog-txt">' + txt + '</div></div>';
+    if (host.__mp === html) return;
+    host.__mp = html;
+    host.innerHTML = html;
+  } catch (e) {}
+};
+try { window.__mangaUpdateProg('', ''); } catch (e) {}
+}
+""".replace("__PROG_RES__", _prog_res_json).replace("__PROG_PHASES__", _prog_phases_json)
+        try:
+            demo.load(None, None, None, js=_prog_js)
+        except Exception:
+            try:
+                demo.load(js=_prog_js)
+            except Exception:
+                pass
+        _qtips_js = """
+() => {
+  const T = __QTIP_JSON__;
+  const hideAll = () => {
+    document.querySelectorAll('div.qtip').forEach((el) => {
+      if (el.__t) clearTimeout(el.__t);
+      el.remove();
+    });
+  };
+  const show = (btn, text) => {
+    hideAll();
+    const tip = document.createElement('div');
+    tip.className = 'qtip';
+    tip.textContent = text;
+    document.body.appendChild(tip);
+    const r = btn.getBoundingClientRect();
+    let x = r.left + (r.width / 2) - (tip.offsetWidth / 2);
+    x = Math.max(8, Math.min(x, window.innerWidth - tip.offsetWidth - 8));
+    let y = r.bottom + 8;
+    if (y + tip.offsetHeight > window.innerHeight - 8)
+      y = Math.max(8, r.top - tip.offsetHeight - 8);
+    tip.style.left = x + 'px';
+    tip.style.top = y + 'px';
+    tip.__src = btn;
+    tip.__t = setTimeout(() => tip.remove(), 10000);
+  };
+  const attach = () => {
+    for (const id in T) {
+      const root = document.getElementById(id);
+      if (!root || root.querySelector('button.qbtn')) continue;
+      const lab = root.querySelector('label')
+        || root.querySelector('div.container > span')
+        || root.querySelector('span.label-wrap')
+        || root;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'qbtn';
+      btn.textContent = '؟';
+      btn.title = '?';
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const cur = document.querySelector('div.qtip');
+        if (cur && cur.__src === btn) {
+          if (cur.__t) clearTimeout(cur.__t);
+          cur.remove();
+          return;
+        }
+        show(btn, T[id]);
+      });
+      lab.appendChild(btn);
+    }
+  };
+  attach();
+  const mo = new MutationObserver(() => {
+    try { attach(); } catch (err) {}
+  });
+  mo.observe(document.body, { childList: true, subtree: true });
+  document.addEventListener('click', (e) => {
+    try {
+      if (!e.target || !e.target.closest) return;
+      if (e.target.closest('button.qbtn')) return;
+      hideAll();
+    } catch (err) {}
+  }, true);
+}
+""".replace("__QTIP_JSON__", _qtip_json)
+        try:
+            demo.load(None, None, None, js=_qtips_js)
+        except Exception:
+            try:
+                demo.load(js=_qtips_js)
+            except Exception:
+                pass
+
+        gr.Markdown(
+            "<div style='text-align:center; opacity:.45; margin-top:16px'>"
+            f"مانگا مترجم PRO v{APP_VER} · RT-DETR + Gemini/… + LaMa-Manga · اجرا روی CPU</div>"
+        )
+
+        gr.HTML(
+            """
+<div class="credit">
+  <button type="button" class="credit-reset" id="manga_reset_all"
+          title="پاک کردنِ همهٔ تنظیماتِ ذخیره‌شده (کلیدها، مدل‌ها، فرم) و بازگشت به پیش‌فرض">
+    ↺ ریست
+  </button>
+</div>
+<div class="support" id="manga_support">
+  <button type="button" class="support-toggle" id="manga_support_toggle"
+          aria-expanded="false" aria-controls="manga_support_body">
+    <span>حمایت مالی</span>
+    <span class="support-kao">ヾ(•ω•`)o</span>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.4 5.6 9l1.4-1.4 5 5 5-5L18.4 9z"/></svg>
+  </button>
+  <div class="support-body" id="manga_support_body">
+    <div class="support-row ton">
+      <span class="support-net">TON</span>
+      <span class="support-addr" data-addr="UQBScvayaxagwTfRBhlLNaqw-sZuadlnBjSvn8OJz7XZJJzT"
+            title="برای کپی کلیک کنید">UQBScvayaxagwTfRBhlLNaqw-sZuadlnBjSvn8OJz7XZJJzT</span>
+      <button type="button" class="support-copy"
+              data-addr="UQBScvayaxagwTfRBhlLNaqw-sZuadlnBjSvn8OJz7XZJJzT">کپی</button>
+    </div>
+    <div class="support-row trx">
+      <span class="support-net">TRX</span>
+      <span class="support-addr" data-addr="TMmLTaCjaW1L2xWZmpR2EBeNyCawCzEkwa"
+            title="برای کپی کلیک کنید">TMmLTaCjaW1L2xWZmpR2EBeNyCawCzEkwa</span>
+      <button type="button" class="support-copy"
+              data-addr="TMmLTaCjaW1L2xWZmpR2EBeNyCawCzEkwa">کپی</button>
+    </div>
+  </div>
+</div>
+"""
+        )
+
+        _support_js = """
+() => {
+  const copied = (btn) => {
+    if (!btn) return;
+    const old = btn.textContent;
+    btn.textContent = 'کپی شد ✓';
+    btn.classList.add('ok');
+    setTimeout(() => {
+      btn.textContent = old;
+      btn.classList.remove('ok');
+    }, 1500);
+  };
+  const fallbackCopy = (txt, btn) => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      copied(btn);
+    } catch (err) {}
+  };
+  document.addEventListener('click', (e) => {
+    try {
+      const t = e.target && e.target.closest
+        ? e.target.closest('.support-copy, .support-addr, .support-toggle') : null;
+      if (!t) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (t.classList.contains('support-toggle')) {
+        const box = t.closest('.support');
+        if (!box) return;
+        const open = box.classList.toggle('open');
+        t.setAttribute('aria-expanded', open ? 'true' : 'false');
+        return;
+      }
+      const addr = t.getAttribute('data-addr');
+      if (!addr) return;
+      let btn = t.classList.contains('support-copy')
+        ? t : (t.parentElement
+               ? t.parentElement.querySelector('.support-copy') : null);
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(addr).then(() => copied(btn),
+            () => fallbackCopy(addr, btn));
+          return;
+        }
+      } catch (err) {}
+      fallbackCopy(addr, btn);
+    } catch (err) {}
+  }, true);
+  const tryBindReset = () => {
+    const btn = document.getElementById('manga_reset_all');
+    if (!btn || btn.__bound) return;
+    btn.__bound = true;
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const ok = window.confirm(
+        'همهٔ تنظیماتِ ذخیره‌شده (کلیدها، مدل‌ها، فرم، واژه‌نامه، نشست) پاک شود و همه‌چیز به حالتِ پیش‌فرض برگردد؟');
+      if (!ok) return;
+      try {
+        const kill = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && (k.indexOf('manga') === 0 || k === 'mt_last_site')) kill.push(k);
+        }
+        kill.forEach((k) => { try { localStorage.removeItem(k); } catch (err) {} });
+      } catch (err) {}
+      try { sessionStorage.clear(); } catch (err) {}
+      window.location.reload();
+    });
+  };
+  tryBindReset();
+  const moR = new MutationObserver(tryBindReset);
+  moR.observe(document.body, { childList: true, subtree: true });
+}
+"""
+        try:
+            demo.load(None, None, None, js=_support_js)
+        except Exception:
+            try:
+                demo.load(js=_support_js)
+            except Exception:
+                pass
+        try:
+            demo.load(_bore_banner_value, None, [bore_banner])
+        except Exception:
+            try:
+                demo.load(fn=_bore_banner_value, outputs=[bore_banner])
+            except Exception:
+                pass
+        try:
+            if hasattr(gr, "Timer"):
+                _bore_timer = gr.Timer(10)
+                _bore_timer.tick(_bore_banner_value, outputs=[bore_banner])
+        except Exception:
+            pass
+
+
+    on_colab = ("google.colab" in sys.modules or bool(os.environ.get("COLAB_RELEASE_TAG")))
+    on_codespace = _detect_codespace()
+    codespace_name = (os.environ.get("CODESPACE_NAME")
+                      or _hostname_codespace_name() or "")
+    if on_codespace:
+        print("[i] GitHub Codespaces: لینک عمومی gradio.live پایین را باز کنید.")
+        if codespace_name:
+            print(f"[i] پشتیبان: https://{codespace_name}-7860.app.github.dev")
+    print(f"[*] فونت اصلی: {find_font() or 'پیدا نشد'}")
+    launch_kw = {}
+    if _gradio_major() >= 6:
+        launch_kw["theme"] = gr.themes.Soft(primary_hue="indigo", neutral_hue="slate")
+        launch_kw["css"] = WEB_CSS_RUNTIME
+    _blocked_paths = None
+    if _web_host():
+        _blocked_paths = [str(CUSTOM_MODELS_PATH), str(CFG_PATH), str(HIST_PATH)]
+        print("[🛡] میزبانِ وبِ عمومی: فایلهایِ حساسِ workspace از /file= بسته شدند.")
+    _env_share = (os.environ.get("MANGA_SHARE") or "").strip().lower()
+    _want_share = (on_colab or on_codespace or (not has_display())
+                   or _env_share in ("1", "on", "yes", "true", "force"))
+    _launch_kw = dict(
+        server_name="0.0.0.0",
+        server_port=int(os.environ.get("MANGA_APP_PORT", "7860")),
+        share=_want_share,
+        inline=on_colab,
+        show_error=True,
+        allowed_paths=[str(WORK_DIR), str(OUT_DIR), str(UPLOAD_DIR), str(FONT_DIR)],
+        blocked_paths=_blocked_paths,
+    )
+    _launch_kw.update(launch_kw)
+    if _bore_mode() != "off":
+        print("[*] تونلِ bore آماده است — اگر لینکِ عمومیِ گرادیو ساخته نشد، خودکار روشن می‌شود.")
+    _bore_watch(demo, int(_launch_kw.get("server_port") or 7860),
+                bool(_launch_kw.get("share")))
+    try:
+        demo.queue(max_size=64).launch(**_launch_kw)
+    except ValueError as _ve:
+        if "localhost" not in str(_ve).lower():
+            raise
+        print("[!] پروکسیِ سیستم چکِ لوکال‌هاست را سد کرد — تلاشِ دوباره…")
+        _no_proxy_localhost()
+        demo.queue(max_size=64).launch(**_launch_kw)
+
+def main():
+    ensure_dirs()
+    args = sys.argv[1:]
+
+    if not any(a in ("--web", "-h", "--help") for a in args):
+        auto_update_on_start(log=print)
+
+    if not manga_py_ok() and not any(a in ("--web", "-h", "--help") for a in args):
+        print(MANGA_MIXED_MSG)
+        if os.name == "nt":
+            try:
+                import tkinter as tk
+                from tkinter import messagebox
+                r = tk.Tk(); r.withdraw()
+                messagebox.showerror(APP_NAME, MANGA_MIXED_MSG)
+            except Exception:
+                pass
+        sys.exit(1)
+
+    if args and args[0] == "--":
+        run_cli(args[1:])
+        return
+    if "--cli" in args and "-i" not in args and "--input" not in args:
+        run_cli([])
+        return
+    if any(a in ("-i", "--input", "-h", "--help") for a in args):
+        run_cli(args)
+        return
+    if "--web" in args:
+        run_web()
+        return
+    if "--desktop" in args:
+        run_desktop()
+        return
+
+    on_colab = "google.colab" in sys.modules or bool(os.environ.get("COLAB_RELEASE_TAG"))
+    headless = (not has_display()) or bool(os.environ.get("SSH_CONNECTION")) or on_colab
+    if headless:
+        print("[*] محیط بدون دسکتاپ → رابط وب")
+        try:
+            run_web()
+        except KeyboardInterrupt:
+            pass
+        return
+
+    try:
+        run_desktop()
+    except Exception as e:
+        print(f"[!] دسکتاپ ممکن نشد ({e}) → رابط وب")
+        run_web()
+
+if __name__ == "__main__":
+    main()
